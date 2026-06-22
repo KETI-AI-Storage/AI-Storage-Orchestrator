@@ -209,7 +209,10 @@ setup_test_environment() {
     
     if ! kubectl get deployment ai-storage-orchestrator -n kube-system >/dev/null 2>&1; then
         echo "• Deploying AI Storage Orchestrator..."
-        cd /root/workspace/ai-storage-orchestrator
+        # 스크립트 위치 기준으로 리포 루트(ai-storage-orchestrator/)를 찾음(하드코딩 경로 제거).
+        local orchestrator_root
+        orchestrator_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+        cd "$orchestrator_root"
         ./scripts/deploy.sh >/dev/null 2>&1
         sleep 60
     fi
