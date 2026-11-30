@@ -1,0 +1,9 @@
+version: effect-rules-v1
+# STORAGE_IO 원인: 워크로드 파드 read+write bytes/s 변화율
+improved_throughput_ratio_min: 0.10
+degraded_throughput_ratio_max: -0.10
+# CPU/MEMORY 원인: 소스 노드 사용률 해소(%p)와 워크로드 진행(파드 CPU 사용량 비) 악화 기준
+relief_min_points: 10
+progress_degraded_ratio_max: -0.10
+# 처리량 판정에 쓰는 io-observer 스냅샷 전체 구간 최소 길이(초)
+full_window_min_seconds: 50

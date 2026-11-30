@@ -1,0 +1,67 @@
+# 티어 성능 상한(max_iops / max_throughput_bytes_per_sec) 측정 Job.
+#
+# 실제 I/O 를 낸다. 운영 시간대에 돌리지 말 것(현장에서 별도 실행한다 — 이 저장소에서는 실행하지 않는다).
+# 네 가지를 차례로 돌린다: 순차 1MiB 읽기/쓰기, 4KiB 무작위 읽기/쓰기. 모두 direct=1(페이지 캐시 우회).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tier-bench-__TIER_LOWER__
+  namespace: __NAMESPACE__
+  labels:
+    app: tier-bench
+    tier: __TIER__
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: tier-bench
+        tier: __TIER__
+      annotations:
+        sidecar.istio.io/inject: "false"
+        # 측정 중에는 우리 수집기를 붙이지 않는다(측정 대상이 아니다).
+        keti.apollo/io-observer: "disabled"
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: fio
+          image: __IMAGE__
+          # 오프라인 현장 기본값은 Never(노드에 tar 로 반입). 인터넷 되는 곳은 KETI_BENCH_IMAGE_PULL_POLICY=IfNotPresent.
+          imagePullPolicy: __PULL_POLICY__
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              D=/bench/fio-$$
+              mkdir -p "$D"
+              SIZE=${FIO_SIZE:-2G}
+              RUNTIME=${FIO_RUNTIME:-60}
+              common="--directory=$D --direct=1 --ioengine=libaio --size=$SIZE \
+                      --runtime=$RUNTIME --time_based --ramp_time=5 --group_reporting --output-format=json"
+              echo "=== seq read 1MiB"
+              fio --name=seq_read  --rw=read      --bs=1m  --iodepth=32 --numjobs=1 $common > /tmp/seq_read.json
+              echo "=== seq write 1MiB"
+              fio --name=seq_write --rw=write     --bs=1m  --iodepth=32 --numjobs=1 $common > /tmp/seq_write.json
+              echo "=== rand read 4KiB"
+              fio --name=rand_read  --rw=randread  --bs=4k --iodepth=64 --numjobs=4 $common > /tmp/rand_read.json
+              echo "=== rand write 4KiB"
+              fio --name=rand_write --rw=randwrite --bs=4k --iodepth=64 --numjobs=4 $common > /tmp/rand_write.json
+              rm -rf "$D"
+              # 결과를 한 줄짜리 구분선과 함께 그대로 출력한다(kubectl logs 로 받아 저장한다).
+              for f in seq_read seq_write rand_read rand_write; do
+                echo "##### BEGIN $f"
+                cat /tmp/$f.json
+                echo "##### END $f"
+              done
+          env:
+            - {name: FIO_SIZE, value: "__FIO_SIZE__"}
+            - {name: FIO_RUNTIME, value: "__FIO_RUNTIME__"}
+          volumeMounts:
+            - {name: bench, mountPath: /bench}
+          resources:
+            requests: {cpu: 500m, memory: 512Mi}
+            limits: {cpu: "4", memory: 2Gi}
+      volumes:
+        - name: bench
+          persistentVolumeClaim: {claimName: __PVC__}

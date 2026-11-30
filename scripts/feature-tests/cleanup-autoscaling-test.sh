@@ -75,7 +75,7 @@ read -p "Do you want to delete DCGM Exporter? (y/N): " -n 1 -r
 echo ""
 if [[ $REPLY =~ ^[Yy]$ ]]; then
     print_info "Deleting DCGM Exporter..."
-    kubectl delete -f /root/workspace/ai-storage-orchestrator/deployments/dcgm-exporter.yaml --ignore-not-found=true
+    kubectl delete -f "$(dirname "$0")/../../deployments/dcgm-exporter.yaml" --ignore-not-found=true
     print_success "DCGM Exporter deleted"
 else
     print_info "Keeping DCGM Exporter"

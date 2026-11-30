@@ -73,7 +73,7 @@ print_step "Deploying GPU test workload..."
 if kubectl get deployment $WORKLOAD_NAME -n $NAMESPACE &> /dev/null; then
     print_info "Workload already exists, skipping deployment"
 else
-    kubectl apply -f /root/workspace/test-gpu-workload.yaml
+    kubectl apply -f "${TEST_GPU_WORKLOAD:-test-gpu-workload.yaml}"
     print_info "Waiting for workload to be ready..."
     kubectl wait --for=condition=available --timeout=120s deployment/$WORKLOAD_NAME -n $NAMESPACE
     print_success "GPU test workload deployed"

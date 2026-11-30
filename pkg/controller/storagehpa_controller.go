@@ -116,9 +116,9 @@ func (r *StorageHPAReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// 3. 메트릭 수집
 	metrics, err := r.collectMetrics(ctx, &storageHPA)
 	if err != nil {
-		log.Printf("[StorageHPA] %s: 메트릭 수집 실패 (시뮬레이션 사용): %v", req.Name, err)
-		// 메트릭 수집 실패시 시뮬레이션 값 사용
-		metrics = r.getSimulatedMetrics()
+		// 실측 메트릭이 없으면 모의값으로 스케일링을 판단하지 않는다(날조 금지).
+		log.Printf("[StorageHPA] %s: 메트릭 수집 실패: %v", req.Name, err)
+		return r.updateStatusFailed(ctx, &storageHPA, fmt.Sprintf("메트릭 수집 실패: %v", err))
 	}
 
 	// 4. 원하는 레플리카 수 계산
@@ -221,19 +221,6 @@ func (r *StorageHPAReconciler) collectMetrics(ctx context.Context, hpa *apollov1
 		storageWriteThroughput: writeMBps,
 		storageIOPS:            iops,
 	}, nil
-}
-
-// getSimulatedMetrics returns simulated metrics when real metrics are unavailable
-func (r *StorageHPAReconciler) getSimulatedMetrics() *metricsData {
-	// 시뮬레이션 값 (테스트용)
-	return &metricsData{
-		cpuPercent:             50 + int32(time.Now().Unix()%40),
-		memoryPercent:          45 + int32(time.Now().Unix()%35),
-		gpuPercent:             40 + int32(time.Now().Unix()%50),
-		storageReadThroughput:  300 + int64(time.Now().Unix()%200),
-		storageWriteThroughput: 80 + int64(time.Now().Unix()%70),
-		storageIOPS:            2000 + int64(time.Now().Unix()%2000),
-	}
 }
 
 // calculateDesiredReplicas calculates the desired replica count based on metrics

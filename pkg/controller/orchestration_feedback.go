@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"ai-storage-orchestrator/pkg/operatorhistory"
 )
 
 type orchestrationFeedbackPayload struct {
@@ -25,10 +27,50 @@ type orchestrationFeedbackPayload struct {
 	Metadata        map[string]interface{} `json:"metadata,omitempty"`
 }
 
-func (mc *MigrationController) publishOrchestrationResult(job *MigrationJob, result string, errMsg string) {
+func historyFacts(job *MigrationJob, result, errMsg string, rolledBack bool) (string, string, *bool) {
+	req := job.Request
+	var parts []string
+	if s := strings.TrimSpace(req.Stage); s != "" {
+		parts = append(parts, "stage="+s)
+	}
+	if s := strings.TrimSpace(req.PolicyName); s != "" {
+		parts = append(parts, "policy="+s)
+	}
+	if s := strings.TrimSpace(req.WorkloadType); s != "" {
+		parts = append(parts, "workload_type="+s)
+	}
+	cond := "direct api request"
+	if len(parts) > 0 {
+		cond = strings.Join(parts, "; ")
+	}
+	basis := strings.TrimSpace(errMsg)
+	if basis == "" && result == "success" {
+		basis = "completed on " + fallback(req.TargetNode, "unknown")
+	}
+	if basis == "" {
+		basis = result
+	}
+	rb := rolledBack
+	return cond, basis, &rb
+}
+
+func (mc *MigrationController) publishOrchestrationResult(job *MigrationJob, result string, errMsg string, rolledBack bool) {
 	if job == nil || job.Request == nil {
 		return
 	}
+	cond, basis, rolled := historyFacts(job, result, errMsg, rolledBack)
+	operatorhistory.Shared().Record(operatorhistory.Entry{
+		WorkloadID:         job.Request.PodNamespace + "/" + job.Request.PodName,
+		Namespace:          job.Request.PodNamespace,
+		Action:             fallback(job.Request.Action, "migrate"),
+		Result:             result,
+		Reason:             errMsg,
+		Node:               fallback(job.Request.TargetNode, ""),
+		ExecutionCondition: cond,
+		JudgmentBasis:      basis,
+		RolledBack:         rolled,
+	})
+
 	endpoint := strings.TrimSpace(os.Getenv("INSIGHT_HUB_ORCH_RESULT_ENDPOINT"))
 	if endpoint == "" {
 		return
@@ -45,12 +87,12 @@ func (mc *MigrationController) publishOrchestrationResult(job *MigrationJob, res
 		BeforeState:     mc.buildBeforeState(job),
 		AfterState:      mc.buildAfterState(job),
 		Metadata: map[string]interface{}{
-			"migration_id":  job.ID,
-			"source_node":   job.Request.SourceNode,
-			"target_node":   job.Request.TargetNode,
+			"migration_id":   job.ID,
+			"source_node":    job.Request.SourceNode,
+			"target_node":    job.Request.TargetNode,
 			"checkpoint_pvc": safeDetailsValue(job, func() string { return job.Details.PVClaimName }),
-			"error_message": errMsg,
-			"stage":         safeDetailsValue(job, func() string { return job.Details.CurrentStage }),
+			"error_message":  errMsg,
+			"stage":          safeDetailsValue(job, func() string { return job.Details.CurrentStage }),
 		},
 	}
 

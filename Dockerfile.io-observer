@@ -1,0 +1,12 @@
+# io-observer: 관측형 I/O 수집기(노드 에이전트 + 사이드카 공용 이미지). bpftrace는 노드 모드에서만 쓴다.
+FROM golang:1.24-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/io-observer ./cmd/io-observer
+
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends bpftrace ca-certificates util-linux && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/io-observer /usr/local/bin/io-observer
+ENTRYPOINT ["/usr/local/bin/io-observer"]

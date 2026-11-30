@@ -1,0 +1,41 @@
+# v2.10 2티어(NVME/HDD) 매핑 (2티어 계약, 2026-10-12). 파일 이름은 TIER_MAPPING_PATH 기본값 호환을 위해 유지.
+# 실증: /lustre/agent/clstvol 단일 네임스페이스, OST 풀 nvmepool(Tier1/NVMe) · coldpool(Tier2/HDD).
+# 논리 계층은 NVME·HDD 둘뿐이다. 레거시 4티어(L1/L2/L3/S3)·SC 이름(storage-l*)·별칭은 aliases로 읽는다
+# (L1·L2→NVME, L3·S3→HDD). 목록에 없는 값은 판정 불가(빈 값)이며 HDD로 떨어뜨리지 않는다.
+version: tier-mapping-v2
+pools:
+  nvmepool: Tier1
+  coldpool: Tier2
+logical:
+  NVME: {tier: Tier1, pool: nvmepool}
+  HDD: {tier: Tier2, pool: coldpool}
+aliases:
+  # → NVME
+  l1: NVME
+  l2: NVME
+  storage-l1: NVME
+  storage-l2: NVME
+  burst: NVME
+  cache: NVME
+  performance: NVME
+  storage-burst: NVME
+  storage-cache: NVME
+  storage-performance: NVME
+  nvme: NVME
+  storage-nvme: NVME
+  ssd: NVME
+  fast: NVME
+  ultra-fast: NVME
+  # → HDD
+  l3: HDD
+  s3: HDD
+  storage-l3: HDD
+  storage-s3: HDD
+  capacity: HDD
+  archive: HDD
+  storage-capacity: HDD
+  storage-archive: HDD
+  hdd: HDD
+  storage-hdd: HDD
+  cold: HDD
+fold_reason: "2티어 매핑에 해당 계층 없음, Tier1/Tier2로 축약"

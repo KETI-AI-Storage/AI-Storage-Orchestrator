@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,10 @@ type InsightController struct {
 	reportsByType      map[string]int64
 	reportsByNamespace map[string]int64
 	lastReportTime     time.Time
+
+	// v2.13 item 6: 파드별 최신 진행 읽기(ns/pod)
+	progress map[string]types.ProgressReading
+	peak     map[string]float64
 }
 
 // NewInsightController creates a new insight controller
@@ -28,6 +33,8 @@ func NewInsightController() *InsightController {
 		signatures:         make(map[string]*types.WorkloadSignature),
 		reportsByType:      make(map[string]int64),
 		reportsByNamespace: make(map[string]int64),
+		progress:           make(map[string]types.ProgressReading),
+		peak:               make(map[string]float64),
 	}
 }
 
@@ -56,6 +63,17 @@ func (c *InsightController) ReceiveReport(report *types.InsightReport) (*types.I
 			c.reportsByType[report.Signature.WorkloadType]++
 		}
 		c.reportsByNamespace[report.PodNamespace]++
+	}
+
+	if report.Progress != nil {
+		r := *report.Progress
+		r.TraceID, r.ReceivedAt = report.TraceID, time.Now()
+		c.progress[key] = r
+		if r.Status == "measured" && r.RateSamplesPerSec > c.peak[key] {
+			c.peak[key] = r.RateSamplesPerSec
+		}
+		log.Printf("[Insight] progress %s trace=%s status=%s rate=%.2f samples/s epoch=%d/%d reason=%q",
+			key, report.TraceID, r.Status, r.RateSamplesPerSec, r.Epoch, r.Epochs, r.Reason)
 	}
 
 	c.totalReports++
@@ -188,4 +206,28 @@ func getFloatOrDefault(sig *types.WorkloadSignature, field string, defaultVal fl
 		return sig.MemoryUsagePercent
 	}
 	return defaultVal
+}
+
+// LatestProgress 는 파드의 최신 진행 읽기다(v2.13 item 6).
+func (c *InsightController) LatestProgress(namespace, pod string) (types.ProgressReading, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	r, ok := c.progress[namespace+"/"+pod]
+	return r, ok
+}
+
+// ProgressList 는 파드별 최신 진행과 최고 처리율 대비 하락이다(트리거 신호, v2.13 item 6).
+func (c *InsightController) ProgressList() []types.ProgressStatus {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]types.ProgressStatus, 0, len(c.progress))
+	for key, r := range c.progress {
+		ns, pod, _ := strings.Cut(key, "/")
+		st := types.ProgressStatus{Namespace: ns, Pod: pod, TraceID: r.TraceID, Latest: r, PeakRate: c.peak[key]}
+		if r.Status == "measured" && st.PeakRate > 0 {
+			st.DropFromPeak = 1 - r.RateSamplesPerSec/st.PeakRate
+		}
+		out = append(out, st)
+	}
+	return out
 }

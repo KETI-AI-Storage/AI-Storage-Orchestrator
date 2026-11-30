@@ -1,0 +1,14 @@
+{
+  "note": "FIXTURE DATA for the stub storage backend adapter. These values are invented for tests/demos and are NOT measured from any storage backend.",
+  "volumes": {
+    "fixture-ns/fixture-hot": {
+      "pool": "nvmepool",
+      "tier": "Tier1",
+      "io": {"read_bytes": 1000, "write_bytes": 2000, "read_ops": 10, "write_ops": 20, "window_seconds": 60}
+    },
+    "fixture-ns/fixture-cold": {
+      "pool": "coldpool",
+      "tier": "Tier2"
+    }
+  }
+}

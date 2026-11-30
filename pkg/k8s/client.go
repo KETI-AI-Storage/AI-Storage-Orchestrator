@@ -1,17 +1,20 @@
+// Package k8s는 Kubernetes API를 사용하는 오케스트레이터 클라이언트를 제공한다.
+//
+// Author: 미정 <미정>
+// Created: 2026-09-02
 package k8s
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"path"
 	"strings"
 	"time"
 
@@ -24,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -37,6 +41,24 @@ type Client struct {
 	clientset        kubernetes.Interface
 	metricsClientset metricsclientset.Interface
 	config           *rest.Config
+}
+
+// Clientset은 컨트롤러에서 공유할 Kubernetes clientset을 반환한다.
+// RestConfig는 동적 클라이언트 생성을 위한 REST 설정을 반환한다.
+func (c *Client) RestConfig() *rest.Config {
+	return c.config
+}
+
+// MetricsClientset 는 metrics.k8s.io 클라이언트다(v2.12 효과 판정용 사용량 조회).
+func (c *Client) MetricsClientset() metricsclientset.Interface {
+	return c.metricsClientset
+}
+
+func (c *Client) Clientset() kubernetes.Interface {
+	if c == nil {
+		return nil
+	}
+	return c.clientset
 }
 
 // NewClient creates a new Kubernetes client
@@ -75,6 +97,16 @@ func NewClient(kubeconfig string) (*Client, error) {
 		metricsClientset: metricsClientset,
 		config:           config,
 	}, nil
+}
+
+// NewClientWithClientset builds a Client from pre-constructed clientsets instead of a
+// kubeconfig. It lets callers (and controller unit tests) inject a fake or shared clientset
+// rather than dialing a real API server.
+func NewClientWithClientset(clientset kubernetes.Interface, metricsClientset metricsclientset.Interface) *Client {
+	return &Client{
+		clientset:        clientset,
+		metricsClientset: metricsClientset,
+	}
 }
 
 // GetPod retrieves a pod by name and namespace.
@@ -318,6 +350,25 @@ func (c *Client) DeletePod(ctx context.Context, namespace, name string) error {
 	})
 }
 
+// DeletePodIfUID는 이름 재사용으로 생긴 다른 Pod를 삭제하지 않도록 UID precondition을 적용한다.
+func (c *Client) DeletePodIfUID(ctx context.Context, namespace, name string, uid k8stypes.UID) error {
+	return c.clientset.CoreV1().Pods(namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+}
+
+// DeleteJob deletes a Job and (via background propagation) its pods.
+func (c *Client) DeleteJob(ctx context.Context, namespace, name string) error {
+	policy := metav1.DeletePropagationBackground
+	return c.clientset.BatchV1().Jobs(namespace).Delete(ctx, name, metav1.DeleteOptions{
+		PropagationPolicy: &policy,
+	})
+}
+
+// DeleteJobIfUID는 이름 재사용으로 생긴 다른 Job을 삭제하지 않도록 UID precondition을 적용한다.
+func (c *Client) DeleteJobIfUID(ctx context.Context, namespace, name string, uid k8stypes.UID) error {
+	propagation := metav1.DeletePropagationBackground
+	return c.clientset.BatchV1().Jobs(namespace).Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &propagation, Preconditions: &metav1.Preconditions{UID: &uid}})
+}
+
 // migrationManagedVolumes are volume (and matching mount) names owned by the
 // migration pipeline. They are stripped from the inherited spec before fresh
 // ones are attached, so re-migrating a pod that is itself a previous migration
@@ -353,9 +404,45 @@ func (c *Client) CreateOptimizedPod(ctx context.Context, originalPod *corev1.Pod
 	return c.clientset.CoreV1().Pods(newPod.Namespace).Create(ctx, newPod, metav1.CreateOptions{})
 }
 
+// CreateOptimizedPodOnce는 결정적 Pod 이름으로 생성하고 이미 존재하면 기존 객체를 반환한다.
+func (c *Client) CreateOptimizedPodOnce(ctx context.Context, originalPod *corev1.Pod, targetNode string, containerStates []types.ContainerState, checkpointPVC, stageMountPath, podName string) (*corev1.Pod, error) {
+	return c.CreateOptimizedPodOnceWithLabels(ctx, originalPod, targetNode, containerStates, checkpointPVC, stageMountPath, podName, nil)
+}
+
+// CreateOptimizedPodOnceWithLabels is CreateOptimizedPodOnce plus extra labels on the new pod
+// (v2.13: the soft-reservation owner label keti.apollo/reservation-id).
+func (c *Client) CreateOptimizedPodOnceWithLabels(ctx context.Context, originalPod *corev1.Pod, targetNode string, containerStates []types.ContainerState, checkpointPVC, stageMountPath, podName string, extraLabels map[string]string) (*corev1.Pod, error) {
+	if c == nil || c.clientset == nil || strings.TrimSpace(podName) == "" {
+		return nil, fmt.Errorf("Kubernetes client and deterministic pod name are required")
+	}
+	newPod := buildOptimizedPodSpec(originalPod, targetNode, containerStates, checkpointPVC, stageMountPath)
+	for k, v := range extraLabels {
+		newPod.Labels[k] = v
+	}
+	newPod.GenerateName = ""
+	newPod.Name = podName
+	created, err := c.clientset.CoreV1().Pods(newPod.Namespace).Create(ctx, newPod, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return c.clientset.CoreV1().Pods(newPod.Namespace).Get(ctx, podName, metav1.GetOptions{})
+	}
+	return created, err
+}
+
 // buildOptimizedPodSpec constructs the optimized (migrated) pod spec from the
 // original pod: it keeps only the containers that should migrate and attaches a
 // fresh checkpoint volume. Pure (no API calls) so it can be unit-tested.
+// mountPathsOverlap reports whether two container paths are the same or one is inside the other.
+func mountPathsOverlap(a, b string) bool {
+	a, b = path.Clean("/"+a), path.Clean("/"+b)
+	if a == b {
+		return true
+	}
+	if a == "/" || b == "/" {
+		return true
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
 func buildOptimizedPodSpec(originalPod *corev1.Pod, targetNode string, containerStates []types.ContainerState, checkpointPVC string, stageMountPath string) *corev1.Pod {
 	// Create new pod spec based on original but optimized
 	newPod := originalPod.DeepCopy()
@@ -409,9 +496,12 @@ func buildOptimizedPodSpec(originalPod *corev1.Pod, targetNode string, container
 				// Drop any migration-managed mounts inherited from a prior
 				// migration so the add-mount logic below adds exactly one.
 				container.VolumeMounts = withoutManagedMounts(container.VolumeMounts)
+				// hasMountPath: path overlaps an existing mount (equal, parent or child). A parent mount over a
+				// workload mount breaks the read-only copies of those mounts the webhook gives its sidecars
+				// (io-observer cannot create /data/tier-nvme inside a read-only /data — 4.82 cycle 8).
 				hasMountPath := func(path string) bool {
 					for _, vm := range container.VolumeMounts {
-						if vm.MountPath == path {
+						if mountPathsOverlap(vm.MountPath, path) {
 							return true
 						}
 					}
@@ -480,6 +570,9 @@ func buildOptimizedPodSpec(originalPod *corev1.Pod, targetNode string, container
 
 // GetPodMetrics retrieves CPU and memory metrics for a pod
 func (c *Client) GetPodMetrics(ctx context.Context, namespace, name string) (*types.ResourceUsage, error) {
+	if c == nil || c.metricsClientset == nil {
+		return nil, fmt.Errorf("metrics client is not configured")
+	}
 	podMetrics, err := c.metricsClientset.MetricsV1beta1().PodMetricses(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get pod metrics: %w", err)
@@ -966,7 +1059,7 @@ func (c *Client) GetWorkloadPodMetrics(ctx context.Context, namespace, workloadN
 		return 0, 0, 0, 0, 0, 0, err
 	}
 
-	var totalCPUPercent, totalMemoryPercent, totalGPUPercent int64
+	var totalCPUPercent, totalMemoryPercent, totalGPUPercent, gpuSamples int64
 	var totalStorageReadMBps, totalStorageWriteMBps, totalStorageIOPS int64
 	podCount := int64(0)
 
@@ -1001,8 +1094,11 @@ func (c *Client) GetWorkloadPodMetrics(ctx context.Context, namespace, workloadN
 			totalMemoryPercent += (podMemoryBytes * 100) / podMemoryRequests
 		}
 
-		gpuPercent := c.calculatePodGPUUtilization(&pod)
-		totalGPUPercent += int64(gpuPercent)
+		// GPU는 측정된 파드만 평균에 넣는다(측정 불가 파드를 0%로 섞지 않는다).
+		if gpuPercent, ok := c.calculatePodGPUUtilization(&pod); ok {
+			totalGPUPercent += int64(gpuPercent)
+			gpuSamples++
+		}
 
 		storageRead, storageWrite, iops := c.calculatePodStorageMetrics(ctx, &pod)
 		totalStorageReadMBps += storageRead
@@ -1018,7 +1114,10 @@ func (c *Client) GetWorkloadPodMetrics(ctx context.Context, namespace, workloadN
 
 	avgCPU := int32(totalCPUPercent / podCount)
 	avgMemory := int32(totalMemoryPercent / podCount)
-	avgGPU := int32(totalGPUPercent / podCount)
+	avgGPU := int32(0)
+	if gpuSamples > 0 {
+		avgGPU = int32(totalGPUPercent / gpuSamples)
+	}
 	avgStorageRead := totalStorageReadMBps / podCount
 	avgStorageWrite := totalStorageWriteMBps / podCount
 	avgIOPS := totalStorageIOPS / podCount
@@ -1027,8 +1126,9 @@ func (c *Client) GetWorkloadPodMetrics(ctx context.Context, namespace, workloadN
 }
 
 // calculatePodGPUUtilization calculates GPU utilization for a pod
-// Attempts to get real GPU metrics via DCGM Exporter, falls back to simulation if unavailable
-func (c *Client) calculatePodGPUUtilization(pod *corev1.Pod) int32 {
+// DCGM Exporter 실측을 반환한다. GPU 요청이 없거나 Running이 아니면 (0, true)이다.
+// DCGM에서 값을 얻지 못하면 모의값을 만들지 않고 (0, false)로 측정 불가를 알린다(날조 금지).
+func (c *Client) calculatePodGPUUtilization(pod *corev1.Pod) (int32, bool) {
 	// Check if pod has GPU resources requested
 	var hasGPU bool
 
@@ -1046,12 +1146,12 @@ func (c *Client) calculatePodGPUUtilization(pod *corev1.Pod) int32 {
 	}
 
 	if !hasGPU {
-		return 0
+		return 0, true
 	}
 
 	// Only try to get metrics for running pods
 	if pod.Status.Phase != corev1.PodRunning {
-		return 0
+		return 0, true
 	}
 
 	// Try to get real GPU metrics via DCGM Exporter
@@ -1060,17 +1160,9 @@ func (c *Client) calculatePodGPUUtilization(pod *corev1.Pod) int32 {
 
 	gpuUtil, err := c.getGPUUtilizationFromDCGM(ctx, pod.Namespace, pod.Name)
 	if err == nil && gpuUtil >= 0 {
-		return gpuUtil
+		return gpuUtil, true
 	}
-
-	// Fallback: Simulate GPU utilization if DCGM metrics unavailable
-	// This happens when:
-	// - DCGM Exporter is not deployed
-	// - Pod-level metrics not yet available
-	// - Network issues accessing DCGM service
-	baseUtil := int32(60)
-	variance := int32(rand.New(rand.NewSource(time.Now().UnixNano())).Int31n(30))
-	return baseUtil + variance
+	return 0, false
 }
 
 // getGPUUtilizationFromDCGM queries DCGM Exporter for GPU utilization of a specific pod
@@ -1458,27 +1550,26 @@ func (c *Client) GetNodeStorageMetrics(ctx context.Context, nodeName string) (re
 	// This could be node_exporter, custom CSD exporter, or Prometheus
 	nodeExporterURL := fmt.Sprintf("http://%s:9100/metrics", nodeName)
 
+	// node_exporter에 닿지 못하면 모의값을 만들지 않고 오류를 반환한다(날조 금지).
 	req, err := http.NewRequestWithContext(ctx, "GET", nodeExporterURL, nil)
 	if err != nil {
-		// Fall back to simulated metrics if node_exporter is not available
-		return c.getSimulatedStorageMetrics(nodeName)
+		return 0, 0, 0, 0, fmt.Errorf("node storage metrics unavailable for %s: %w", nodeName, err)
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		// Fall back to simulated metrics
-		return c.getSimulatedStorageMetrics(nodeName)
+		return 0, 0, 0, 0, fmt.Errorf("node storage metrics unavailable for %s: %w", nodeName, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return c.getSimulatedStorageMetrics(nodeName)
+		return 0, 0, 0, 0, fmt.Errorf("node storage metrics unavailable for %s: node_exporter status %d", nodeName, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return c.getSimulatedStorageMetrics(nodeName)
+		return 0, 0, 0, 0, fmt.Errorf("node storage metrics unavailable for %s: %w", nodeName, err)
 	}
 
 	// Parse Prometheus metrics for storage I/O
@@ -1545,23 +1636,6 @@ func (c *Client) GetNodeStorageMetrics(ctx context.Context, nodeName string) (re
 	return readMBps, writeMBps, iops, utilization, nil
 }
 
-// getSimulatedStorageMetrics returns simulated storage metrics for testing
-func (c *Client) getSimulatedStorageMetrics(nodeName string) (readMBps, writeMBps, iops int64, utilization int32, err error) {
-	// Generate deterministic but varied metrics based on node name
-	hash := 0
-	for _, ch := range nodeName {
-		hash += int(ch)
-	}
-
-	// Simulate realistic storage I/O metrics
-	readMBps = int64(50 + (hash % 200))   // 50-250 MB/s
-	writeMBps = int64(20 + (hash % 100))  // 20-120 MB/s
-	iops = int64(1000 + (hash % 3000))    // 1000-4000 IOPS
-	utilization = int32(20 + (hash % 60)) // 20-80%
-
-	return readMBps, writeMBps, iops, utilization, nil
-}
-
 // ListPodsOnNode returns a list of pod names running on a specific node
 func (c *Client) ListPodsOnNode(ctx context.Context, nodeName string) ([]types.PodRef, error) {
 	fieldSelector := fields.OneTermEqualSelector("spec.nodeName", nodeName).String()
@@ -1588,48 +1662,14 @@ func (c *Client) ListPodsOnNode(ctx context.Context, nodeName string) ([]types.P
 
 // calculatePodStorageMetrics calculates storage I/O metrics for a pod
 // Returns: (read throughput MB/s, write throughput MB/s, IOPS)
-// For AI/ML workloads, storage I/O is critical for data loading performance
+// 실측(Prometheus container_fs_*)이 없으면 0(데이터 없음)을 반환한다. PVC 크기 기반 추정이나
+// 난수 모의값으로 채우지 않는다(날조 금지).
 func (c *Client) calculatePodStorageMetrics(ctx context.Context, pod *corev1.Pod) (readMBps, writeMBps, iops int64) {
-	// Try to get real storage metrics from node exporter or cAdvisor
-	// Priority 1: Query Prometheus node-exporter for container-level disk I/O
 	realRead, realWrite, realIOPS, err := c.getStorageMetricsFromPrometheus(ctx, pod.Namespace, pod.Name)
-	if err == nil && (realRead > 0 || realWrite > 0 || realIOPS > 0) {
-		return realRead, realWrite, realIOPS
+	if err != nil {
+		return 0, 0, 0
 	}
-
-	// Priority 2: Estimate from PVC usage patterns
-	estimatedRead, estimatedWrite, estimatedIOPS := c.estimateStorageMetricsFromPVC(ctx, pod)
-	if estimatedRead > 0 || estimatedWrite > 0 || estimatedIOPS > 0 {
-		return estimatedRead, estimatedWrite, estimatedIOPS
-	}
-
-	// Fallback: Simulate storage metrics for AI/ML workloads
-	// AI training typically has high read throughput (dataset loading)
-	// and moderate write throughput (checkpoints, logs)
-
-	// Check if pod has PVCs (indicates data-intensive workload)
-	hasPVC := false
-	for _, vol := range pod.Spec.Volumes {
-		if vol.PersistentVolumeClaim != nil {
-			hasPVC = true
-			break
-		}
-	}
-
-	if hasPVC {
-		// Simulate typical AI training I/O pattern
-		// Read: 200-800 MB/s (dataset streaming)
-		// Write: 50-200 MB/s (checkpoint saving)
-		// IOPS: 1000-5000 (mixed read/write)
-		baseRead := int64(400 + rand.New(rand.NewSource(time.Now().UnixNano())).Int63n(400))
-		baseWrite := int64(100 + rand.New(rand.NewSource(time.Now().UnixNano())).Int63n(100))
-		baseIOPS := int64(2000 + rand.New(rand.NewSource(time.Now().UnixNano())).Int63n(3000))
-
-		return baseRead, baseWrite, baseIOPS
-	}
-
-	// No PVC - minimal storage I/O
-	return 0, 0, 0
+	return realRead, realWrite, realIOPS
 }
 
 // getStorageMetricsFromPrometheus queries Prometheus for container disk I/O metrics
@@ -1750,6 +1790,10 @@ func (c *Client) GetPodResourceInfo(ctx context.Context, namespace, name string)
 		CreationTime:  pod.CreationTimestamp.Time,
 		PriorityValue: 0,
 		PriorityClass: "",
+		UID:           string(pod.UID),
+	}
+	if ref := metav1.GetControllerOf(pod); ref != nil {
+		info.OwnerKind, info.OwnerUID, info.OwnerName = ref.Kind, string(ref.UID), ref.Name
 	}
 
 	// Get priority information
@@ -1840,293 +1884,3 @@ func (c *Client) EvictPod(ctx context.Context, namespace, name string, gracePeri
 	return nil
 }
 
-// estimateStorageMetricsFromPVC estimates storage I/O based on PVC size and age
-// Assumes larger/older PVCs have higher I/O activity for AI/ML data loading
-func (c *Client) estimateStorageMetricsFromPVC(ctx context.Context, pod *corev1.Pod) (readMBps, writeMBps, iops int64) {
-	totalPVCSize := int64(0)
-	pvcCount := 0
-
-	for _, vol := range pod.Spec.Volumes {
-		if vol.PersistentVolumeClaim == nil {
-			continue
-		}
-
-		pvcName := vol.PersistentVolumeClaim.ClaimName
-		pvc, err := c.clientset.CoreV1().PersistentVolumeClaims(pod.Namespace).Get(ctx, pvcName, metav1.GetOptions{})
-		if err != nil {
-			continue
-		}
-
-		// Get PVC storage size
-		if storageSize, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
-			totalPVCSize += storageSize.Value()
-			pvcCount++
-		}
-	}
-
-	if pvcCount == 0 {
-		return 0, 0, 0
-	}
-
-	// Estimate I/O based on PVC size
-	// Assumption: Larger datasets = more I/O activity
-	// 100GB PVC ≈ 200 MB/s read, 50 MB/s write
-	// 1TB PVC ≈ 500 MB/s read, 150 MB/s write
-	totalGB := totalPVCSize / (1024 * 1024 * 1024)
-
-	if totalGB > 1000 {
-		totalGB = 1000 // Cap at 1TB
-	}
-
-	readMBps = 100 + (totalGB * 40 / 100) // 100-500 MB/s
-	writeMBps = 30 + (totalGB * 12 / 100) // 30-150 MB/s
-	iops = 1000 + (totalGB * 100 / 100)   // 1000-2000 IOPS
-
-	return readMBps, writeMBps, iops
-}
-
-type cachePrefetchPodResult struct {
-	Bytes int64  `json:"bytes"`
-	Files int64  `json:"files"`
-	Error string `json:"error,omitempty"`
-}
-
-// RunCachePrefetchPod은 source PVC를 마운트한 임시 Pod에서 sourcePath 하위 파일을 스캔해 로드 크기를 계산한다.
-func (c *Client) RunCachePrefetchPod(ctx context.Context, namespace, pvcName, sourcePath, jobID string) (int64, int64, error) {
-	trimmedJobID := strings.ToLower(strings.ReplaceAll(jobID, "_", "-"))
-	if trimmedJobID == "" {
-		trimmedJobID = fmt.Sprintf("%d", time.Now().Unix())
-	}
-	if len(trimmedJobID) > 32 {
-		trimmedJobID = trimmedJobID[:32]
-	}
-	podName := fmt.Sprintf("cache-prefetch-%s", trimmedJobID)
-
-	if sourcePath == "" || sourcePath == "." {
-		sourcePath = "/data"
-	}
-
-	script := strings.Join([]string{
-		"import json, os, sys",
-		`root = os.path.normpath(sys.argv[1] if len(sys.argv) > 1 else "/data")`,
-		"if not os.path.exists(root):",
-		`  print(json.dumps({"error": f"source path not found: {root}"}))`,
-		"  raise SystemExit(2)",
-		"total = 0",
-		"files = 0",
-		"for dirpath, _, filenames in os.walk(root):",
-		"  for name in filenames:",
-		"    path = os.path.join(dirpath, name)",
-		"    if os.path.isfile(path):",
-		"      files += 1",
-		"      total += os.path.getsize(path)",
-		"if files == 0:",
-		`  print(json.dumps({"error": f"no regular files under {root}"}))`,
-		"  raise SystemExit(3)",
-		`print(json.dumps({"bytes": total, "files": files}))`,
-	}, "\n")
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      podName,
-			Namespace: namespace,
-			Labels: map[string]string{
-				"app":                             "ai-storage-orchestrator",
-				"component":                       "cache-prefetch",
-				"ai-storage.orchestrator/cacheID": jobID,
-			},
-			// WHY: cache-prefetch Pod 은 main container(prefetch) 가 종료되면 즉시 정리해야
-			//      한다. 클러스터의 insight-trace mutating webhook 이 사이드카를 주입할 때
-			//      Pod annotation 으로 main container 를 식별한다. 아래 세 키를 모두 박아
-			//      ① insight-trace 의 자동 종료 로직(mlops.keti.io/main-container),
-			//      ② demo 표준 키(insight-trace.keti.io/main-container) 와 호환되게 한다.
-			Annotations: map[string]string{
-				"insight-trace.keti.io/main-container": "prefetch",
-				"mlops.keti.io/main-container":         "prefetch",
-				"workload.keti.io/main-container":      "prefetch",
-			},
-		},
-		Spec: corev1.PodSpec{
-			RestartPolicy: corev1.RestartPolicyNever,
-			// WHY: insight-trace 사이드카가 Kubernetes API 로 자기 Pod 상태를 polling 해서
-			//      main container 종료 시 자신을 끝낸다. default SA 는 자기 Pod GET 권한이
-			//      없어 polling 이 매번 401/403 으로 실패하고 사이드카가 영원히 살아남아
-			//      Pod 이 Completed 되지 못한다. orchestrator 의 SA(권한 보유) 를 위임한다.
-			ServiceAccountName: "ai-storage-orchestrator",
-			Containers: []corev1.Container{
-				{
-					Name:            "prefetch",
-					Image:           "python:3.11-slim",
-					ImagePullPolicy: corev1.PullIfNotPresent,
-					Command: []string{
-						"python3", "-c", script, sourcePath,
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "source-pvc",
-							MountPath: "/data",
-							ReadOnly:  true,
-						},
-					},
-				},
-			},
-			Volumes: []corev1.Volume{
-				{
-					Name: "source-pvc",
-					VolumeSource: corev1.VolumeSource{
-						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-							ClaimName: pvcName,
-							ReadOnly:  true,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	if _, err := c.clientset.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-		return 0, 0, fmt.Errorf("create cache-prefetch pod %s/%s: %w", namespace, podName, err)
-	}
-	logPrefix := fmt.Sprintf("cache-prefetch pod %s/%s", namespace, podName)
-	defer func() {
-		_ = c.clientset.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-	}()
-
-	waitCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-
-	for {
-		select {
-		case <-waitCtx.Done():
-			return 0, 0, fmt.Errorf("%s timeout: %w", logPrefix, waitCtx.Err())
-		case <-time.After(2 * time.Second):
-		}
-
-		current, err := c.clientset.CoreV1().Pods(namespace).Get(waitCtx, podName, metav1.GetOptions{})
-		if err != nil {
-			return 0, 0, fmt.Errorf("get %s: %w", logPrefix, err)
-		}
-
-		// WHY: insight-trace sidecar 가 prefetch 종료 후에도 살아남으면 Pod.Phase 가 영원히
-		//      Running 으로 머무른다. main container 단위 Terminated 만으로 결과를 결정해
-		//      sidecar 의 lifecycle 과 무관하게 cache 정책이 PASS 되도록 한다.
-		if isCachePrefetchContainerTerminated(current) {
-			result, err := readCachePrefetchResult(waitCtx, c, namespace, podName, current, logPrefix)
-			if err != nil {
-				return 0, 0, err
-			}
-			return result.Bytes, result.Files, nil
-		}
-
-		switch current.Status.Phase {
-		case corev1.PodSucceeded, corev1.PodFailed:
-			var logText string
-			logErrs := make([]string, 0, 3)
-			for i := 0; i < 3; i++ {
-				logReq := c.clientset.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{Container: "prefetch"})
-				rawLogs, logErr := logReq.Do(waitCtx).Raw()
-				if logErr == nil {
-					logText = strings.TrimSpace(string(rawLogs))
-					if logText != "" {
-						break
-					}
-					logErrs = append(logErrs, "empty logs")
-				} else {
-					logErrs = append(logErrs, logErr.Error())
-					// Pod가 이미 정리됐더라도 직전 terminal 상태를 기준으로 fallback 판단 가능
-					if apierrors.IsNotFound(logErr) {
-						break
-					}
-				}
-				select {
-				case <-waitCtx.Done():
-					break
-				case <-time.After(800 * time.Millisecond):
-				}
-			}
-
-			if logText != "" {
-				lines := strings.Split(logText, "\n")
-				last := strings.TrimSpace(lines[len(lines)-1])
-
-				var result cachePrefetchPodResult
-				if err := json.Unmarshal([]byte(last), &result); err == nil {
-					if result.Error != "" {
-						return 0, 0, fmt.Errorf("%s error: %s", logPrefix, result.Error)
-					}
-					if current.Status.Phase == corev1.PodFailed {
-						return 0, 0, fmt.Errorf("%s failed without explicit error", logPrefix)
-					}
-					return result.Bytes, result.Files, nil
-				}
-
-				if current.Status.Phase == corev1.PodFailed {
-					return 0, 0, fmt.Errorf("%s failed: %s", logPrefix, logText)
-				}
-			}
-
-			// 로그 회수 실패 시 ContainerStatuses 종료 정보를 fallback으로 사용한다.
-			for _, cs := range current.Status.ContainerStatuses {
-				if cs.Name != "prefetch" || cs.State.Terminated == nil {
-					continue
-				}
-				t := cs.State.Terminated
-				if t.ExitCode == 0 {
-					return 0, 0, nil
-				}
-				return 0, 0, fmt.Errorf("%s terminated(exit=%d reason=%s message=%s logs=%s)",
-					logPrefix, t.ExitCode, t.Reason, strings.TrimSpace(t.Message), strings.Join(logErrs, " | "))
-			}
-			return 0, 0, fmt.Errorf("%s terminated but no logs/status details (logErrors=%s)", logPrefix, strings.Join(logErrs, " | "))
-		}
-	}
-}
-
-// isCachePrefetchContainerTerminated 는 cache-prefetch Pod 의 main container(prefetch)가
-// 종료되었는지만 본다. Sidecar 컨테이너(insight-trace 등) 의 살아있음 여부는 무시한다.
-func isCachePrefetchContainerTerminated(pod *corev1.Pod) bool {
-	if pod == nil {
-		return false
-	}
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == "prefetch" && cs.State.Terminated != nil {
-			return true
-		}
-	}
-	return false
-}
-
-// readCachePrefetchResult 는 prefetch 컨테이너가 Terminated 된 시점에 로그 또는 종료 코드를
-// 기반으로 cache-prefetch 결과를 해석한다.
-func readCachePrefetchResult(ctx context.Context, c *Client, namespace, podName string, current *corev1.Pod, logPrefix string) (*cachePrefetchPodResult, error) {
-	// 로그 1차 시도: prefetch 컨테이너의 stdout
-	logReq := c.clientset.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{Container: "prefetch"})
-	rawLogs, logErr := logReq.Do(ctx).Raw()
-	logText := strings.TrimSpace(string(rawLogs))
-
-	if logText != "" {
-		lines := strings.Split(logText, "\n")
-		last := strings.TrimSpace(lines[len(lines)-1])
-		var result cachePrefetchPodResult
-		if jerr := json.Unmarshal([]byte(last), &result); jerr == nil {
-			if result.Error != "" {
-				return nil, fmt.Errorf("%s error: %s", logPrefix, result.Error)
-			}
-			return &result, nil
-		}
-	}
-
-	// fallback: 종료 코드만 본다.
-	for _, cs := range current.Status.ContainerStatuses {
-		if cs.Name != "prefetch" || cs.State.Terminated == nil {
-			continue
-		}
-		t := cs.State.Terminated
-		if t.ExitCode == 0 {
-			return &cachePrefetchPodResult{}, nil
-		}
-		return nil, fmt.Errorf("%s prefetch container terminated exit=%d reason=%s message=%s logErr=%v",
-			logPrefix, t.ExitCode, t.Reason, strings.TrimSpace(t.Message), logErr)
-	}
-	return nil, fmt.Errorf("%s prefetch terminated but no logs/status details (logErr=%v)", logPrefix, logErr)
-}

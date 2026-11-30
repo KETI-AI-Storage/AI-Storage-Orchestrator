@@ -1,0 +1,1 @@
+{"job_name":"keti-lustre-probe-02","lustre_job_id":"keti-lustre-probe-02","collected_at":"2026-11-19T04:30:47Z","first_seen":"2026-11-19T04:24:47Z","volume_id":"clstvol","storage_node_id":"ExaStor2-A","rack_id":"rack-1","storage_tier":"HDD","collection_status":"ok","mount_path":"/lustre/agent/clstvol"}

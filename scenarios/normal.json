@@ -1,0 +1,17 @@
+{
+  "scenario_id": "normal",
+  "schema_version": "scenario.metric.v1",
+  "observations": [
+    {
+      "pod": "keti-workload/prep-4417-decode-2",
+      "read_iops": 1200,
+      "write_iops": 300,
+      "read_throughput_bps": 52428800,
+      "write_throughput_bps": 13107200,
+      "queue_depth": 4,
+      "cache_hit_ratio": 0.92,
+      "storage_wait_ratio": 0.03,
+      "fsync_latency_ms": 2
+    }
+  ]
+}

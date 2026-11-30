@@ -17,7 +17,6 @@ scripts/
     ├── check_pv.sh                     # PV/PVC 체크
     ├── cleanup-autoscaling-test.sh     # 오토스케일링 테스트 정리
     ├── demo-zero-downtime.sh           # Zero-downtime 마이그레이션 데모
-    ├── README-AUTOSCALING-TEST.md      # 오토스케일링 테스트 가이드
     ├── show-migration-info.sh          # 마이그레이션 정보 표시
     ├── simulate-gpu-load.sh            # GPU 부하 시뮬레이션
     └── test-autoscaling.sh             # 오토스케일링 기능 테스트
@@ -89,9 +88,7 @@ Go 바이너리를 빌드합니다. 선택적으로 태그를 지정할 수 있�
 - **test-autoscaling.sh**: 오토스케일링 기능 전체 워크플로우 자동 테스트
 - **simulate-gpu-load.sh**: 다양한 GPU 부하 시나리오 시뮬레이션
 - **cleanup-autoscaling-test.sh**: 오토스케일링 테스트 후 리소스 정리
-- **README-AUTOSCALING-TEST.md**: 오토스케일링 테스트 상세 가이드
 
-**자세한 내용은 [feature-tests/README-AUTOSCALING-TEST.md](feature-tests/README-AUTOSCALING-TEST.md)를 참고하세요.**
 
 ### 기타 테스트
 
@@ -182,10 +179,8 @@ kubectl logs -n kube-system -l app=ai-storage-orchestrator --previous
 
 ## 📚 관련 문서
 
-- [ARCHITECTURE.md](../ARCHITECTURE.md) - 프로젝트 전체 개요
 - [Autoscaling API Guide](../docs/autoscaling_api_guide.md) - 오토스케일링 API 가이드
 - [DCGM Setup Guide](../docs/dcgm_setup_guide.md) - GPU 메트릭 수집 설정
-- [Feature Tests Guide](feature-tests/README-AUTOSCALING-TEST.md) - 기능 테스트 상세 가이드
 
 ## 💡 팁
 

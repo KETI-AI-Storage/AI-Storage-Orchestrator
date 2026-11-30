@@ -1,0 +1,26 @@
+version: match-weights-v1
+# 7 component 가중치. 입력이 없는(unavailable) component는 점수 산정에서 제외되고 나머지 가중치로 정규화된다.
+# 규격 Score 대응: tier_fit=Storage Tier Aware, io_pattern=I/O Pattern Based, data_locality=Data Locality Aware,
+# pipeline_stage=Pipeline Stage Aware, congestion/headroom/move_cost=보조 항(규격 Score 외).
+# v2.9 추가 3종(data_locality·io_pattern·pipeline_stage)의 값은 초기 정책값이다(실증 데이터로 재조정).
+profiles:
+  default:          {tier_fit: 0.20, headroom: 0.15, congestion: 0.15, move_cost: 0.10, data_locality: 0.15, io_pattern: 0.10, pipeline_stage: 0.15}
+  tier-mismatch:    {tier_fit: 0.35, headroom: 0.10, congestion: 0.10, move_cost: 0.05, data_locality: 0.05, io_pattern: 0.25, pipeline_stage: 0.10}
+  io-congestion:    {tier_fit: 0.10, headroom: 0.15, congestion: 0.40, move_cost: 0.05, data_locality: 0.10, io_pattern: 0.10, pipeline_stage: 0.10}
+  migration-policy: {tier_fit: 0.20, headroom: 0.10, congestion: 0.20, move_cost: 0.30, data_locality: 0.10, io_pattern: 0.05, pipeline_stage: 0.05}
+  locality-loss:    {tier_fit: 0.10, headroom: 0.10, congestion: 0.10, move_cost: 0.15, data_locality: 0.40, io_pattern: 0.05, pipeline_stage: 0.10}
+  stage-retransfer: {tier_fit: 0.10, headroom: 0.10, congestion: 0.10, move_cost: 0.10, data_locality: 0.15, io_pattern: 0.05, pipeline_stage: 0.40}
+# P7 진단(원인별 판정) → 프로필 자동 선택. 성립 원인이 여럿이면 order 순서로 고른다.
+selection:
+  order: [queue_contention, tier_mismatch, stage_retransfer, locality_loss]
+  profiles:
+    queue_contention: io-congestion
+    tier_mismatch: tier-mismatch
+    stage_retransfer: stage-retransfer
+    locality_loss: locality-loss
+# 점수 산식 파라미터(코드에 고정하지 않음). 초기 정책값 — 실증 데이터로 재조정.
+scoring:
+  tier_step_per_level: 25        # 다단 티어에서 요구보다 한 단계 낮을 때 감점(2티어 매핑은 한 단계 부족 = 요구 미충족 100)
+  queue_depth_saturation: 64     # 혼잡도 100%로 보는 디바이스 평균 대기열 깊이
+  move_cost_budget_seconds: 30   # 이동 비용 100%로 보는 이동 시간(초)
+  same_rack_score: 60            # 같은 랙·다른 노드의 data_locality / pipeline_stage 점수

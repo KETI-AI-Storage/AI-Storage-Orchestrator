@@ -37,6 +37,6 @@ type K8sClientInterface interface {
 	GetPodResourceInfo(ctx context.Context, namespace, name string) (*types.PodResourceInfo, error)
 	EvictPod(ctx context.Context, namespace, name string, gracePeriodSeconds int64) error
 
-	// Caching operations
-	RunCachePrefetchPod(ctx context.Context, namespace, pvcName, sourcePath, jobID string) (bytesLoaded int64, fileCount int64, err error)
+	// Caching operations: v2.13 item 7 — the cache copy runs through CacheCopyRunner (pkg/k8s.CacheCopier), not this
+	// interface (the former RunCachePrefetchPod only counted files; it copied nothing).
 }

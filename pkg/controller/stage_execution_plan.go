@@ -1,3 +1,7 @@
+// Package controller는 단계별 실행 계획의 메모리 저장소를 제공한다.
+//
+// Author: 미정 <미정>
+// Created: 2026-09-02
 package controller
 
 import (
@@ -8,7 +12,7 @@ import (
 	"ai-storage-orchestrator/pkg/types"
 )
 
-// StageExecutionPlanStore는 run_id + target_stage 기준 계획을 관리한다.
+// StageExecutionPlanStore는 namespace + run_id + target_stage 기준 계획을 관리한다.
 type StageExecutionPlanStore struct {
 	mu    sync.RWMutex
 	plans map[string]*types.StageExecutionPlan
@@ -36,30 +40,30 @@ func (s *StageExecutionPlanStore) Save(plan *types.StageExecutionPlan) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := stageExecutionPlanKey(normalized.RunID, normalized.TargetStage)
+	key := stageExecutionPlanKey(normalized.Namespace, normalized.RunID, normalized.TargetStage)
 	if existing, ok := s.plans[key]; ok && !existing.CreatedAt.IsZero() {
 		normalized.CreatedAt = existing.CreatedAt
 	}
 	s.plans[key] = normalized
 }
 
-// Get은 run_id + target_stage 기준 계획을 조회한다.
-func (s *StageExecutionPlanStore) Get(runID, targetStage string) (*types.StageExecutionPlan, bool) {
+// Get은 namespace + run_id + target_stage 기준 계획을 조회한다.
+func (s *StageExecutionPlanStore) Get(namespace, runID, targetStage string) (*types.StageExecutionPlan, bool) {
 	if s == nil {
 		return nil, false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	plan, ok := s.plans[stageExecutionPlanKey(runID, targetStage)]
+	plan, ok := s.plans[stageExecutionPlanKey(namespace, runID, targetStage)]
 	if !ok {
 		return nil, false
 	}
 	return cloneStageExecutionPlan(plan), true
 }
 
-func stageExecutionPlanKey(runID, targetStage string) string {
-	return strings.TrimSpace(runID) + "::" + strings.ToLower(strings.TrimSpace(targetStage))
+func stageExecutionPlanKey(namespace, runID, targetStage string) string {
+	return strings.TrimSpace(namespace) + "::" + strings.TrimSpace(runID) + "::" + strings.ToLower(strings.TrimSpace(targetStage))
 }
 
 func cloneStageExecutionPlan(plan *types.StageExecutionPlan) *types.StageExecutionPlan {

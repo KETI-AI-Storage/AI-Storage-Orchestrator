@@ -1,0 +1,117 @@
+# =============================================================================
+# KETI gluesys mock server — v2.13, 4.82 test profile ONLY (nightly verification). NOT deployed by default.
+#
+# 이것은 Gluesys 구성요소가 아니다. Gluesys 데이터 플레인 API 규격 미수령 상태에서 KETI 가 가정한 API
+# (assumed-api v0, pkg/storagebackend/gluesysmock)를 흉내 내는 시험 서버다. 모든 응답에 X-KETI-Mock 헤더와
+# data_origin=mock 이 붙고, orchestrator 는 그 값을 source=mock·quality=mock 으로만 기록한다(실측 아님).
+#
+# 실증(TTA) 클러스터에는 절대 적용하지 않는다. Gluesys 자원(flexa-csi, tiering-system 등)을 건드리지 않는다.
+# 이 매니페스트는 keti 네임스페이스의 자기 자원만 만든다.
+#
+# 이미지: Dockerfile.gluesys-mock 으로 빌드(이 커밋에서는 빌드하지 않음), imagePullPolicy Never(로컬 containerd).
+#
+# orchestrator 를 모의 서버에 붙이는 env(시험 프로필에서만; 기본값은 모두 끔/none):
+#   STORAGE_BACKEND_ADAPTER=gluesys-mock
+#   GLUESYS_MOCK_ENDPOINT=http://keti-gluesys-mock.keti.svc:8090
+#   NODE_STORAGE_STATE_ENABLED=true          # writer 가 노드마다 조회 → NodeStorageState CR 에 provider=mock·source=mock·quality=mock 으로 쓴다
+#   (스케줄러는 SCHEDULER_ALLOW_MOCK_STORAGE=true + SCHEDULER_NODE_STORAGE_STATE_ENABLED=true 일 때만 그 값을 점수에 쓴다 — 개발 전용)
+#   STORAGE_BACKEND_CSI_ADAPTERS=csi.flexa.com=gluesys-mock   # (선택) flexa 볼륨을 모의 어댑터로 라우팅
+#   # STORAGE_BACKEND_MOCK_AS_MEASURED=true   # 시험 전용. 기본 경로는 읽지 않음 — nightly 에서도 켜지 않는다.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keti-gluesys-mock-fixture
+  namespace: keti
+  labels:
+    app: keti-gluesys-mock
+    keti.apollo/test-profile: "true"
+data:
+  fixture.json: |
+    {
+      "note": "MOCK values invented by KETI for nightly verification; NOT measured from any Gluesys/Lustre system",
+      "default_node": {
+        "storage_node_id": "mock-oss-1",
+        "rack_id": "mock-rack-a",
+        "tiers": [
+          {"tier": "NVME", "pool": "nvmepool", "capacity_bytes": 4398046511104, "free_bytes": 1099511627776,
+           "max_iops": 500000, "max_throughput_bps": 8589934592, "cache_hit_ratio": 0.82, "queue_depth": 4, "latency_ms": 0.4},
+          {"tier": "HDD", "pool": "coldpool", "capacity_bytes": 70368744177664, "free_bytes": 43980465111040,
+           "max_iops": 4000, "max_throughput_bps": 1073741824, "cache_hit_ratio": null, "queue_depth": 12, "latency_ms": 8.5}
+        ]
+      },
+      "default_volume": {"pool": "coldpool", "tier": "HDD",
+        "io": {"read_bytes": 10485760, "write_bytes": 2097152, "read_ops": 640, "write_ops": 128, "window_seconds": 60}}
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keti-gluesys-mock
+  namespace: keti
+  labels:
+    app: keti-gluesys-mock
+    keti.apollo/test-profile: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keti-gluesys-mock
+  template:
+    metadata:
+      labels:
+        app: keti-gluesys-mock
+        keti.apollo/test-profile: "true"
+    spec:
+      containers:
+      - name: gluesys-mock
+        image: keti-gluesys-mock:v2.13-test
+        imagePullPolicy: Never
+        env:
+        - name: PORT
+          value: "8090"
+        - name: MOCK_FIXTURE
+          value: /fixture/fixture.json
+        - name: MOCK_LOG_INTERVAL
+          value: 60s
+        ports:
+        - containerPort: 8090
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8090
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - name: fixture
+          mountPath: /fixture
+          readOnly: true
+      volumes:
+      - name: fixture
+        configMap:
+          name: keti-gluesys-mock-fixture
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keti-gluesys-mock
+  namespace: keti
+  labels:
+    app: keti-gluesys-mock
+    keti.apollo/test-profile: "true"
+spec:
+  selector:
+    app: keti-gluesys-mock
+  ports:
+  - name: http
+    port: 8090
+    targetPort: 8090

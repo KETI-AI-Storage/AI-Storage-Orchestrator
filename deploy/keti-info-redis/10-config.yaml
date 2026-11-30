@@ -1,0 +1,32 @@
+# KETI 정보 Redis 설정. 글루시스 Redis 와는 다른 인스턴스다(여기만 KETI 가 쓴다).
+# 계정·비밀번호는 이 파일에 없다 — Secret keti-info-redis-acl 의 users.acl 로 들어온다(README 참고).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keti-info-redis-config
+  namespace: __NAMESPACE__
+  labels:
+    app: keti-info-redis
+data:
+  redis.conf: |
+    # 단일 인스턴스. 복제·클러스터 없음.
+    bind 0.0.0.0
+    port 6379
+    protected-mode no
+
+    # 지속성: AOF 켬(초당 fsync). 데이터셋·단계 기록은 재시작 뒤에도 남아야 한다.
+    appendonly yes
+    appendfsync everysec
+    dir /data
+
+    # 계정은 ACL 파일로만 준다(redis.conf 에 user 줄을 두지 않는다 — 둘을 섞으면 기동이 실패한다).
+    aclfile /etc/redis/acl/users.acl
+
+    # 메모리 상한: 기록량이 작아 128MB 로 둔다. 넘으면 쓰기를 거부해(noeviction)
+    # 조용히 지워지지 않게 한다.
+    maxmemory 128mb
+    maxmemory-policy noeviction
+
+    # 느린 질의만 기록. 명령 인자에 비밀이 들어가지 않도록 일반 로그는 늘리지 않는다.
+    slowlog-log-slower-than 50000
+    loglevel notice

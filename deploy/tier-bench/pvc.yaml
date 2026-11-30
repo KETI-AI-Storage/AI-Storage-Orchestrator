@@ -1,0 +1,15 @@
+# 측정용 PVC. 측정이 끝나면 지운다. StorageClass 는 측정할 티어의 것을 준다.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tier-bench-__TIER_LOWER__
+  namespace: __NAMESPACE__
+  labels:
+    app: tier-bench
+    tier: __TIER__
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: __STORAGE_CLASS__
+  resources:
+    requests:
+      storage: __PVC_SIZE__

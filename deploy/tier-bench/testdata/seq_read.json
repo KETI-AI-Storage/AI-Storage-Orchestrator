@@ -1,0 +1,3 @@
+{"fio version":"fio-3.35","jobs":[{"jobname":"seq_read","job options":{"rw":"read","bs":"1m"},
+ "read":{"io_bytes":390070272,"bw":6355200,"bw_bytes":6507724800,"iops":6206.0},
+ "write":{"io_bytes":0,"bw":0,"bw_bytes":0,"iops":0.0}}]}

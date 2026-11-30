@@ -1,15 +1,25 @@
+// Package apis는 오케스트레이터 HTTP API를 제공한다.
+//
+// Author: 미정 <미정>
+// Created: 2026-09-02
 package apis
 
 import (
+	"ai-storage-orchestrator/pkg/operatorhistory"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
 
+	"ai-storage-orchestrator/pkg/configapi"
 	"ai-storage-orchestrator/pkg/controller"
 	"ai-storage-orchestrator/pkg/etri"
 	"ai-storage-orchestrator/pkg/k8s"
+	"ai-storage-orchestrator/pkg/metrics"
+	nodestoragestate "ai-storage-orchestrator/pkg/nodestoragestate"
+	"ai-storage-orchestrator/pkg/operatorfacade"
+	"ai-storage-orchestrator/pkg/tier"
 	"ai-storage-orchestrator/pkg/types"
 
 	"github.com/gin-gonic/gin"
@@ -17,6 +27,7 @@ import (
 
 // Handler provides HTTP API endpoints for the migration orchestrator
 type Handler struct {
+	operatorHistory         *operatorhistory.Store // nil = operatorhistory.Shared()
 	migrationController     *controller.MigrationController
 	autoscalingController   *controller.AutoscalingController
 	loadbalancingController *controller.LoadbalancingController
@@ -25,10 +36,55 @@ type Handler struct {
 	cachingController       *controller.CachingController
 	insightController       *controller.InsightController
 	etriHTTPHandler         *etri.HTTPHandler
+	actionFacade            *operatorfacade.Facade
+	diagnosisService        *controller.DiagnosisService
+	snapshotRepo            SnapshotRepository
+	snapshotEnricher        SnapshotEnricher
+	tierReader              tier.Reader
+	tierWriter              tier.Writer
+	tierHistory             TierHistoryLister
+	inefficiencyRules       *metrics.InefficiencyRules
+	matchPreview            MatchPreviewFunc
+	// v2.13.6: 이동 전 마운트 확인(확인 파드 1회). nil 이면 엔드포인트가 503.
+	mountProbe MountProbeFunc
+	// v2.13.7: 운영 설정 조회·검증·변경(INT-07). nil 이면 /api/v1/config 경로가 503.
+	configService *configapi.Service
+	// configAuthorizer: nil 이면 인가를 하지 않는다(단위 시험·클라이언트 없는 기동).
+	configAuthorizer configapi.Authorizer
+	configHistory    ConfigHistoryFunc
+	contextStore     controller.ContextStore
+	reservations     ReservationLister
+	nodeStoragePush  nodestoragestate.Push
+}
+
+// SetNodeStoragePush는 노드 상태 push 수신기다. 토큰이 비어 있으면 경로는 404 다.
+func (h *Handler) SetNodeStoragePush(p nodestoragestate.Push) {
+	h.nodeStoragePush = p
+}
+
+// SetSnapshotRepository는 StorageSnapshot 저장소를 주입한다(nil이면 503 응답). main 배선은 Task 4.
+func (h *Handler) SetSnapshotRepository(r SnapshotRepository) {
+	h.snapshotRepo = r
+}
+
+// SetContextStore는 Context CAS 저장소를 주입한다(nil이면 503 응답). main 배선은 Task 4.
+func (h *Handler) SetContextStore(s controller.ContextStore) {
+	h.contextStore = s
+}
+
+// NewHandlerWithDiagnosis는 Context diagnosis 기록 서비스를 주입한 API handler를 생성한다.
+func NewHandlerWithDiagnosis(migrationController *controller.MigrationController, autoscalingController *controller.AutoscalingController, loadbalancingController *controller.LoadbalancingController, provisioningController *controller.ProvisioningController, preemptionController *controller.PreemptionController, cachingController *controller.CachingController, insightController *controller.InsightController, etriHTTPHandler *etri.HTTPHandler, diagnosisService *controller.DiagnosisService, actionFacade ...*operatorfacade.Facade) *Handler {
+	handler := NewHandler(migrationController, autoscalingController, loadbalancingController, provisioningController, preemptionController, cachingController, insightController, etriHTTPHandler, actionFacade...)
+	handler.diagnosisService = diagnosisService
+	return handler
 }
 
 // NewHandler creates a new API handler
-func NewHandler(migrationController *controller.MigrationController, autoscalingController *controller.AutoscalingController, loadbalancingController *controller.LoadbalancingController, provisioningController *controller.ProvisioningController, preemptionController *controller.PreemptionController, cachingController *controller.CachingController, insightController *controller.InsightController, etriHTTPHandler *etri.HTTPHandler) *Handler {
+func NewHandler(migrationController *controller.MigrationController, autoscalingController *controller.AutoscalingController, loadbalancingController *controller.LoadbalancingController, provisioningController *controller.ProvisioningController, preemptionController *controller.PreemptionController, cachingController *controller.CachingController, insightController *controller.InsightController, etriHTTPHandler *etri.HTTPHandler, actionFacade ...*operatorfacade.Facade) *Handler {
+	facade := operatorfacade.NewFacade()
+	if len(actionFacade) > 0 && actionFacade[0] != nil {
+		facade = actionFacade[0]
+	}
 	return &Handler{
 		migrationController:     migrationController,
 		autoscalingController:   autoscalingController,
@@ -38,6 +94,7 @@ func NewHandler(migrationController *controller.MigrationController, autoscaling
 		cachingController:       cachingController,
 		insightController:       insightController,
 		etriHTTPHandler:         etriHTTPHandler,
+		actionFacade:            facade,
 	}
 }
 
@@ -60,7 +117,35 @@ func (h *Handler) SetupRoutes() *gin.Engine {
 		v1.GET("/migrations/:id", h.getMigration)
 		v1.GET("/migrations/:id/status", h.getMigrationStatus)
 		v1.GET("/stage-execution-plans", h.getStageExecutionPlan)
+		v1.POST("/actions/plans", h.dryRunActionPlan)
+		v1.POST("/actions", h.executeActionPlan)
+		v1.GET("/actions/:action_id", h.getActionPlan)
+		v1.GET("/actions/:action_id/result", h.getActionResult)
+		v1.GET("/actions/idempotency/:key", h.getActionResultByIdempotencyKey)
+		v1.GET("/actions/idempotency/:key/plan", h.getActionPlanByIdempotencyKey)
+		v1.POST("/contexts/diagnosis", h.recordDiagnosis)
+		// PUT/GET은 POST와 다른 메서드 트리라 정적 경로 "/contexts/diagnosis"와 충돌하지 않는다.
+		v1.PUT("/contexts/:context_id", h.putContext)
+		v1.GET("/contexts/:context_id", h.getContext)
 		v1.GET("/metrics", h.getMetrics)
+		v1.GET("/operator-history", h.getOperatorHistory)
+		// 토큰이 없으면 404. 토큰 값은 로그에 남기지 않는다.
+		v1.POST("/node-storage-states", gin.WrapH(h.nodeStoragePush))
+		v1.POST("/storage-snapshots", h.ingestStorageSnapshot)
+		v1.GET("/storage-snapshots/latest", h.getLatestStorageSnapshotByTrace)
+		v1.GET("/storage-snapshots", h.listStorageSnapshots)
+		h.registerTierRoutes(v1)
+		h.registerReservationRoutes(v1)
+		v1.GET("/diagnosis/inefficiency", h.diagnoseInefficiency)
+		v1.GET("/match/preview", h.previewMatch)
+		v1.POST("/mount-probe", h.probeMount)
+
+		// 운영 설정(INT-07): 조회·검증. 변경(PUT)은 T4 에서 같은 경로에 붙는다.
+		v1.GET("/config", h.listConfig)
+		v1.GET("/config/:resource", h.getConfig)
+		v1.POST("/config/:resource/validate", h.validateConfig)
+		v1.PUT("/config/:resource", h.putConfig)
+		v1.GET("/config-changes", h.getConfigChanges)
 
 		// Autoscaling API endpoints
 		v1.POST("/autoscaling", h.createAutoscaler)
@@ -103,6 +188,7 @@ func (h *Handler) SetupRoutes() *gin.Engine {
 
 		// Insight API endpoints (워크로드 시그니처 수집)
 		v1.POST("/insight/report", h.receiveInsightReport)
+		v1.GET("/insight/progress", h.listInsightProgress)
 		v1.GET("/insight/signatures", h.listInsightSignatures)
 		v1.GET("/insight/signatures/:namespace/:name", h.getInsightSignature)
 		v1.GET("/insight/metrics", h.getInsightMetrics)
@@ -115,6 +201,104 @@ func (h *Handler) SetupRoutes() *gin.Engine {
 	}
 
 	return router
+}
+
+// getActionPlan은 action_id로 저장된 ActionPlan을 반환한다.
+func (h *Handler) getActionPlan(c *gin.Context) {
+	plan, err := h.actionFacade.GetAction(c.Request.Context(), c.Param("action_id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, plan)
+}
+
+// getActionResult은 action_id로 저장된 ActionResult를 반환한다.
+func (h *Handler) getActionResult(c *gin.Context) {
+	result, err := h.actionFacade.GetActionResult(c.Request.Context(), c.Param("action_id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// getActionResultByIdempotencyKey는 idempotency key로 저장된 ActionResult를 반환한다.
+func (h *Handler) getActionResultByIdempotencyKey(c *gin.Context) {
+	result, err := h.actionFacade.GetActionResultByIdempotencyKey(c.Request.Context(), c.Param("key"))
+	if err != nil || result == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "action result not found"})
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// getActionPlanByIdempotencyKey는 idempotency key로 저장된 ActionPlan을 반환한다.
+func (h *Handler) getActionPlanByIdempotencyKey(c *gin.Context) {
+	plan, err := h.actionFacade.GetActionByIdempotencyKey(c.Request.Context(), c.Param("key"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "action plan not found"})
+		return
+	}
+	c.JSON(http.StatusOK, plan)
+}
+
+type diagnosisRecordRequest struct {
+	Snapshot types.StorageSnapshotV1 `json:"snapshot"`
+	Input    metrics.DiagnosisInput  `json:"input"`
+}
+
+// recordDiagnosis는 주입된 YAML 규칙 기반 DiagnosisService로 Context diagnosis를 기록한다.
+func (h *Handler) recordDiagnosis(c *gin.Context) {
+	if h.diagnosisService == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Diagnosis service is not configured"})
+		return
+	}
+	var request diagnosisRecordRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid diagnosis request", "details": err.Error()})
+		return
+	}
+	updated, err := h.diagnosisService.Record(c.Request.Context(), &request.Snapshot, request.Input)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Diagnosis recording failed", "details": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, updated)
+}
+
+// executeActionPlan은 Migration만 공통 실행 경로로 전달하고 기본 설정에서는 dry-run 결과를 반환한다.
+func (h *Handler) executeActionPlan(c *gin.Context) {
+	var plan types.ActionPlanV1
+	if err := c.ShouldBindJSON(&plan); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ActionPlan format", "details": err.Error()})
+		return
+	}
+	result, err := h.actionFacade.Submit(c.Request.Context(), &plan)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Action execution failed", "details": err.Error()})
+		return
+	}
+	c.JSON(http.StatusAccepted, result)
+}
+
+// dryRunActionPlan은 ActionPlanV1의 실행 전 검증만 수행한다.
+func (h *Handler) dryRunActionPlan(c *gin.Context) {
+	var plan types.ActionPlanV1
+	if err := c.ShouldBindJSON(&plan); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ActionPlan format", "details": err.Error()})
+		return
+	}
+	result := h.actionFacade.DryRun(&plan)
+	status := http.StatusOK
+	if result.Status == types.ActionResultRejected {
+		status = http.StatusBadRequest
+	} else if result.Status == types.ActionResultDuplicate {
+		status = http.StatusConflict
+	} else if result.Status == types.ActionResultExecutionDisabled {
+		status = http.StatusNotImplemented
+	}
+	c.JSON(status, result)
 }
 
 // healthCheck provides a simple health check endpoint
@@ -231,17 +415,18 @@ func (h *Handler) getMetrics(c *gin.Context) {
 	c.JSON(http.StatusOK, metrics)
 }
 
-// getStageExecutionPlan handles GET /api/v1/stage-execution-plans?run_id=...&target_stage=...
+// getStageExecutionPlan handles GET /api/v1/stage-execution-plans?namespace=...&run_id=...&target_stage=...
 func (h *Handler) getStageExecutionPlan(c *gin.Context) {
+	namespace := c.Query("namespace")
 	runID := c.Query("run_id")
 	targetStage := c.Query("target_stage")
-	if runID == "" || targetStage == "" {
+	if namespace == "" || runID == "" || targetStage == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "run_id and target_stage are required",
+			"error": "namespace, run_id, and target_stage are required",
 		})
 		return
 	}
-	plan, err := h.migrationController.GetStageExecutionPlan(runID, targetStage)
+	plan, err := h.migrationController.GetStageExecutionPlan(namespace, runID, targetStage)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"error":   "StageExecutionPlan not found",
@@ -848,4 +1033,10 @@ func (h *Handler) getInsightSignature(c *gin.Context) {
 func (h *Handler) getInsightMetrics(c *gin.Context) {
 	metrics := h.insightController.GetMetrics()
 	c.JSON(http.StatusOK, metrics)
+}
+
+// listInsightProgress handles GET /api/v1/insight/progress (v2.13 item 6: 워크로드 처리율·최고 대비 하락, 트리거 신호)
+func (h *Handler) listInsightProgress(c *gin.Context) {
+	list := h.insightController.ProgressList()
+	c.JSON(http.StatusOK, gin.H{"progress": list, "count": len(list)})
 }

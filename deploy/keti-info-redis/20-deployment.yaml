@@ -1,0 +1,66 @@
+# Redis 7.x 단일 인스턴스. 비밀번호는 Secret(keti-info-redis-acl)의 users.acl 로만 들어온다.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keti-info-redis
+  namespace: __NAMESPACE__
+  labels:
+    app: keti-info-redis
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate        # RWO 볼륨 하나를 쓰므로 롤링하지 않는다
+  selector:
+    matchLabels:
+      app: keti-info-redis
+  template:
+    metadata:
+      labels:
+        app: keti-info-redis
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      # KETI_INFO_NODE 를 주면 그 노드에만 뜬다(render.sh 가 이 줄을 nodeSelector 로 바꾸고, 비면 지운다).
+      # PVC 가 ReadWriteOnce 이므로 노드를 고정하면 재기동 때도 같은 노드에서 볼륨을 다시 붙인다.
+__NODE_SELECTOR__
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: redis
+          image: __IMAGE__
+          # 현장은 오프라인이고 노드 containerd 에 tar 로 반입한다 → 기본 Never(없으면 바로 실패해서 눈에 보인다).
+          # 인터넷이 되는 개발 클러스터에서는 KETI_INFO_IMAGE_PULL_POLICY=IfNotPresent 로 렌더한다.
+          imagePullPolicy: __PULL_POLICY__
+          args: ["/etc/redis/redis.conf"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          volumeMounts:
+            - {name: config, mountPath: /etc/redis/redis.conf, subPath: redis.conf, readOnly: true}
+            - {name: acl, mountPath: /etc/redis/acl, readOnly: true}
+            - {name: data, mountPath: /data}
+          # 인증이 켜져 있어 PING 도 거부되므로(NOAUTH) TCP 열림만 본다.
+          readinessProbe:
+            tcpSocket: {port: redis}
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: {port: redis}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+      volumes:
+        - name: config
+          configMap: {name: keti-info-redis-config}
+        - name: acl
+          secret: {secretName: keti-info-redis-acl, defaultMode: 0400}
+        - name: data
+          persistentVolumeClaim: {claimName: keti-info-redis-data}

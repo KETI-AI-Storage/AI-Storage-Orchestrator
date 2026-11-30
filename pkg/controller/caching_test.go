@@ -2,8 +2,7 @@ package controller
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -12,32 +11,25 @@ import (
 	"ai-storage-orchestrator/pkg/types"
 )
 
-// TestUpdateCacheStats_DoesNotFabricate locks in the caching-metrics honesty fix.
-// There is no data-plane telemetry source for cache statistics (the
-// gluesys.Integration interface has no stats read-back), so updateCacheStats must
-// leave hit/throughput/IOPS/latency UNMEASURED rather than synthesize
-// realistic-looking numbers from wall-clock time (the previous behavior fabricated
-// them via time.Now().Unix()%N). This mirrors the migration savings honesty rule:
-// never report fabricated metrics.
-func TestUpdateCacheStats_DoesNotFabricate(t *testing.T) {
+// TestCachingMetrics_DoNotInventHitsOrSavings locks in v2.13 item 7: hit/request counters were never incremented and the
+// "estimated savings" (hits*1MB, hits*10ms) were invented from them — the metrics report hit stats as not measured.
+func TestCachingMetrics_DoNotInventHitsOrSavings(t *testing.T) {
 	cc := NewCachingController(nil, nil)
-	job := &CacheJob{
-		ID:      "cache-test",
-		Request: &types.CachingRequest{TargetTier: types.TierNVMe},
-		Details: &types.CacheDetails{
-			Stats: &types.CacheStats{},
-		},
+	m := cc.GetMetrics()
+	if !strings.HasPrefix(m.HitStats, "not measured") || m.TotalCachedBytes != 0 || m.VerifiedCopies != 0 {
+		t.Errorf("metrics %+v", m)
 	}
-
-	cc.updateCacheStats(job)
-
-	s := job.Details.Stats
-	if s.TotalRequests != 0 || s.CacheHits != 0 || s.CacheMisses != 0 || s.HitRatio != 0 {
-		t.Errorf("hit stats fabricated: %+v (no telemetry source → must stay unmeasured)", s)
+	b, _ := json.Marshal(m)
+	for _, k := range []string{"estimated_io_saved_bytes", "estimated_time_saved_ms", "global_hit_ratio", "total_read_throughput_mbps", "total_iops"} {
+		if strings.Contains(string(b), k) {
+			t.Errorf("metrics still carry %s: %s", k, b)
+		}
 	}
-	if s.ReadThroughputMBps != 0 || s.WriteThroughputMBps != 0 || s.IOPS != 0 ||
-		s.AvgReadLatencyUs != 0 || s.AvgWriteLatencyUs != 0 {
-		t.Errorf("I/O stats fabricated: %+v (no telemetry source → must stay unmeasured)", s)
+	sb, _ := json.Marshal(types.CacheStats{})
+	for _, k := range []string{"cache_hits", "total_requests", "hit_ratio", "read_throughput_mbps", "iops", "avg_read_latency_us"} {
+		if strings.Contains(string(sb), `"`+k+`"`) {
+			t.Errorf("cache stats still carry %s: %s", k, sb)
+		}
 	}
 }
 
@@ -110,68 +102,20 @@ func newTestCacheJob(id, pvc string, tier types.StorageTier, accountedBytes int6
 	}
 }
 
-// TestPerformEviction_RemovesLocalCacheAndReportsFreedBytes proves eviction does
-// real, backend-independent work: it deletes the orchestrator-local warmup cache
-// directory, credits EvictedDataBytes with the bytes it ACTUALLY freed, resets
-// state to inactive, and dispatches the backend ReleaseDatasetHint.
-func TestPerformEviction_RemovesLocalCacheAndReportsFreedBytes(t *testing.T) {
+// TestPerformEviction_NoCreatedClaim_NoFabrication proves that when this job holds no cache claim, eviction reports 0
+// evicted bytes (never the accounted CacheSizeBytes), still transitions to inactive, and still signals the backend.
+func TestPerformEviction_NoCreatedClaim_NoFabrication(t *testing.T) {
 	rec := &recordingGluesys{}
 	cc := NewCachingController(nil, rec)
-	cc.cacheRoot = t.TempDir()
-
-	job := newTestCacheJob("cache-evict", "ds1", types.TierSSD, 0)
-
-	dir := cc.cacheDir(job.ID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	payload := []byte("0123456789") // 10 bytes
-	if err := os.WriteFile(filepath.Join(dir, "f"), payload, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cc.performEviction(job)
-
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Errorf("expected local cache dir removed, stat err=%v", err)
-	}
-	if job.Details.Stats.EvictedDataBytes != int64(len(payload)) {
-		t.Errorf("EvictedDataBytes = %d, want %d (only actually-freed bytes)", job.Details.Stats.EvictedDataBytes, len(payload))
-	}
-	if job.Details.CacheSizeBytes != 0 {
-		t.Errorf("CacheSizeBytes = %d, want 0", job.Details.CacheSizeBytes)
-	}
-	if job.Status != types.CachingStatusInactive {
-		t.Errorf("status = %s, want inactive", job.Status)
-	}
-	if job.Details.Stats.LastEvictionTime == nil {
-		t.Error("LastEvictionTime not set")
-	}
-	if release, _, _ := rec.snapshot(); release != 1 {
-		t.Errorf("ReleaseDatasetHint calls = %d, want 1", release)
-	}
-}
-
-// TestPerformEviction_NoLocalData_NoFabrication proves that when there is no local
-// warmup cache to reclaim, eviction reports 0 freed bytes (never fabricates the
-// accounted CacheSizeBytes as "evicted"), still transitions to inactive, and still
-// signals the backend.
-func TestPerformEviction_NoLocalData_NoFabrication(t *testing.T) {
-	rec := &recordingGluesys{}
-	cc := NewCachingController(nil, rec)
-	cc.cacheRoot = t.TempDir() // empty: no directory exists for this job
-
-	// 12345 accounted bytes that are NOT locally resident — eviction must not
-	// claim to have freed them.
 	job := newTestCacheJob("cache-nodata", "ds2", types.TierSSD, 12345)
 
 	cc.performEviction(job)
 
 	if job.Details.Stats.EvictedDataBytes != 0 {
-		t.Errorf("EvictedDataBytes = %d, want 0 (no local data → no fabricated eviction)", job.Details.Stats.EvictedDataBytes)
+		t.Errorf("EvictedDataBytes = %d, want 0 (no claim deleted -> no fabricated eviction)", job.Details.Stats.EvictedDataBytes)
 	}
-	if job.Status != types.CachingStatusInactive {
-		t.Errorf("status = %s, want inactive", job.Status)
+	if job.Status != types.CachingStatusInactive || job.Details.Stats.LastEvictionTime == nil {
+		t.Errorf("status = %s, eviction time %v", job.Status, job.Details.Stats.LastEvictionTime)
 	}
 	if release, _, _ := rec.snapshot(); release != 1 {
 		t.Errorf("ReleaseDatasetHint calls = %d, want 1", release)

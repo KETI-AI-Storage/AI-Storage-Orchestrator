@@ -41,6 +41,7 @@ Thumbs.db
 tmp/
 temp/
 
+
 # API Documentation
 docs/
 .tmp-go/

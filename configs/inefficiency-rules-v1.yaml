@@ -1,0 +1,24 @@
+# 4대 비효율 원인 판정 규칙(규격 '비효율 원인 매칭' 시트 KETI 판단값).
+# 기존 diagnosis-rules-v1 값을 재사용한 항목은 (v1) 표기. 나머지는 초기 정책값으로, 실증 기준값 수령 후 재조정한다.
+# 판정: 결정 지표가 모두 측정되면 성립/미성립, 결정에 필요한 지표가 없거나 proxy(partial)뿐이면 판정불가.
+version: inefficiency-rules-v1
+locality:                       # ① 지역성 손실
+  rw_amplification_min: 2       # (v1) 실제 처리량/요청량
+  remote_read_ratio_min: 0.5    # 원격 읽기 / 앱 읽기
+tier:                           # ② 티어 미스매치
+  random_read_ratio_min: 0.5    # 랜덤 읽기 우세
+  small_file_ratio_min: 0.5     # (v1) 64KiB 미만 파일 비율
+  fsync_latency_ms_min: 10      # (v1) 쓰기 동기화 중심
+  avg_io_latency_ms_min: 10     # 티어 성능 압박(평균 지연)
+  throughput_utilization_min: 0.8  # 처리량/티어 최대 처리량
+  cache_hit_ratio_max: 0.5
+stage:                          # ③ 단계 간 재전송
+  stage_transfer_bytes_min: 1048576   # (v1)
+  temp_space_ratio_min: 0.8           # 임시공간 피크 / 볼륨 가용
+  metadata_ops_min: 1000              # (v1) 구간당 readdir+getattr
+contention:                     # ④ 대기열·경합
+  storage_wait_ratio_min: 0.2   # (v1) I/O 대기 시간 비율
+  node_util_ratio_min: 0.8      # 디바이스 사용률
+  node_queue_depth_min: 2       # 평균 대기열 깊이
+  concurrent_job_count_min: 2
+  fsync_latency_ms_min: 10      # (v1)

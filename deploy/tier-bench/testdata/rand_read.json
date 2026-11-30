@@ -1,0 +1,3 @@
+{"fio version":"fio-3.35","jobs":[{"jobname":"rand_read","job options":{"rw":"randread","bs":"4k"},
+ "read":{"io_bytes":4096000,"bw":1000000,"bw_bytes":1024000000,"iops":250000.0},
+ "write":{"io_bytes":0,"bw":0,"bw_bytes":0,"iops":0.0}}]}

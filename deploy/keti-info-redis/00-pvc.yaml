@@ -1,0 +1,14 @@
+# KETI 정보 Redis 데이터(AOF) 볼륨. storageClassName 은 render.sh 로 바꾼다(기본 storage-nvme).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: keti-info-redis-data
+  namespace: __NAMESPACE__
+  labels:
+    app: keti-info-redis
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: __STORAGE_CLASS__
+  resources:
+    requests:
+      storage: 1Gi

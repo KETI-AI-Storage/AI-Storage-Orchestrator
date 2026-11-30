@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,30 +17,38 @@ import (
 
 // LoadbalancingController manages loadbalancing operations
 type LoadbalancingController struct {
-	k8sClient          K8sClientInterface
+	k8sClient           K8sClientInterface
 	migrationController *MigrationController
-	jobs               map[string]*LoadbalancingJob
-	jobsMux            sync.RWMutex
-	metrics            *types.LoadbalancingMetrics
+	jobs                map[string]*LoadbalancingJob
+	jobsMux             sync.RWMutex
+	metrics             *types.LoadbalancingMetrics
+	// v2.13 item 7: closed loop 이동 실행기·효과 판정기(loadbalancing_closed_loop.go), 설정 기본값.
+	moves       LoadbalanceMoveExecutor
+	effectJudge LoadbalanceEffectJudge
+	defaults    LoadbalanceDefaults
+	// v2.13 bundle 1: DEGRADED 판정 뒤 옮긴 파드를 출발 노드로 되돌리는지(LOADBALANCE_ROLLBACK_ENABLED, 기본 꺼짐).
+	rollbackEnabled bool
 }
 
 // LoadbalancingJob represents an active loadbalancing job
 type LoadbalancingJob struct {
-	ID          string
-	Request     *types.LoadbalancingRequest
-	Status      types.LoadbalancingStatus
-	Details     *types.LoadbalancingDetails
-	CreatedAt   time.Time
-	ctx         context.Context
-	cancel      context.CancelFunc
+	ID        string
+	Request   *types.LoadbalancingRequest
+	Status    types.LoadbalancingStatus
+	Details   *types.LoadbalancingDetails
+	CreatedAt time.Time
+	ctx       context.Context
+	cancel    context.CancelFunc
+	cycle     int
 }
 
 // NewLoadbalancingController creates a new loadbalancing controller.
 func NewLoadbalancingController(k8sClient K8sClientInterface, migrationController *MigrationController) *LoadbalancingController {
 	return &LoadbalancingController{
-		k8sClient:          k8sClient,
+		k8sClient:           k8sClient,
 		migrationController: migrationController,
-		jobs:               make(map[string]*LoadbalancingJob),
+		jobs:                make(map[string]*LoadbalancingJob),
+		defaults:            LoadLoadbalanceDefaults(nil),
 		metrics: &types.LoadbalancingMetrics{
 			TotalLoadbalancingJobs:  0,
 			ActiveLoadbalancingJobs: 0,
@@ -53,6 +62,7 @@ func (lc *LoadbalancingController) StartLoadbalancing(req *types.LoadbalancingRe
 	if err := lc.validateRequest(req); err != nil {
 		return "", fmt.Errorf("invalid request: %w", err)
 	}
+	configDefaults := lc.defaults.applyDefaults(req)
 
 	// Create loadbalancing job
 	jobID := fmt.Sprintf("lb-%s", uuid.New().String()[:8])
@@ -63,9 +73,11 @@ func (lc *LoadbalancingController) StartLoadbalancing(req *types.LoadbalancingRe
 		Request: req,
 		Status:  types.LoadbalancingStatusPending,
 		Details: &types.LoadbalancingDetails{
-			CreatedAt:         time.Now(),
-			PlannedMigrations: make([]types.MigrationPlan, 0),
+			CreatedAt:          time.Now(),
+			PlannedMigrations:  make([]types.MigrationPlan, 0),
 			ExecutedMigrations: make([]types.MigrationResult, 0),
+			EffectState:        types.EffectStateNoneRecorded,
+			ConfigDefaults:     configDefaults,
 		},
 		CreatedAt: time.Now(),
 		ctx:       ctx,
@@ -114,31 +126,11 @@ func (lc *LoadbalancingController) validateRequest(req *types.LoadbalancingReque
 		return fmt.Errorf("invalid strategy: %s", req.Strategy)
 	}
 
-	// Set default thresholds
-	if req.CPUThreshold == 0 {
-		req.CPUThreshold = 80
+	// v2.13 item 7: 비어 있는 임계값은 StartLoadbalancing 에서 설정 기본값(LoadbalanceDefaults, env)으로 채우고
+	// status.config_defaults 에 출처와 함께 남긴다(고정 숫자를 측정값처럼 쓰지 않는다).
+	if req.ImbalanceMinPoints < 0 {
+		return fmt.Errorf("imbalance_min_points must be >= 0")
 	}
-	if req.MemoryThreshold == 0 {
-		req.MemoryThreshold = 80
-	}
-	if req.GPUThreshold == 0 {
-		req.GPUThreshold = 80
-	}
-	if req.MaxMigrationsPerCycle == 0 {
-		req.MaxMigrationsPerCycle = 5
-	}
-
-	// Set default Storage I/O thresholds for AI/ML workloads
-	if req.StorageReadThreshold == 0 {
-		req.StorageReadThreshold = 500 // 500 MB/s
-	}
-	if req.StorageWriteThreshold == 0 {
-		req.StorageWriteThreshold = 200 // 200 MB/s
-	}
-	if req.StorageIOPSThreshold == 0 {
-		req.StorageIOPSThreshold = 5000 // 5000 IOPS
-	}
-
 	return nil
 }
 
@@ -204,11 +196,15 @@ func (lc *LoadbalancingController) runLoadbalancing(job *LoadbalancingJob) {
 	}
 }
 
-// executeCycle executes one cycle of loadbalancing
+// executeCycle executes one cycle of loadbalancing.
+//
+// v2.13 item 7: 계획 → before 실측 → 이동(각각 migration closed loop, 끝날 때까지) → 마지막 이동 완료 뒤 전체 구간
+// after 실측으로 효과 판정. 이동 직후 상태를 다시 읽어 "개선" 으로 보고하던 단계는 없앴다.
 func (lc *LoadbalancingController) executeCycle(job *LoadbalancingJob) error {
 	// Phase 1: Analyze cluster state
 	lc.jobsMux.Lock()
 	job.Status = types.LoadbalancingStatusAnalyzing
+	job.cycle++
 	lc.jobsMux.Unlock()
 
 	clusterState, err := lc.analyzeClusterState(job)
@@ -221,7 +217,7 @@ func (lc *LoadbalancingController) executeCycle(job *LoadbalancingJob) error {
 	lc.jobsMux.Unlock()
 
 	// Phase 2: Calculate migration plan
-	migrationPlan, err := lc.calculateMigrationPlan(job, clusterState)
+	migrationPlan, planReason, err := lc.planCycle(job, clusterState)
 	if err != nil {
 		return fmt.Errorf("failed to calculate migration plan: %w", err)
 	}
@@ -229,36 +225,46 @@ func (lc *LoadbalancingController) executeCycle(job *LoadbalancingJob) error {
 	lc.jobsMux.Lock()
 	job.Details.PlannedMigrations = migrationPlan
 	job.Details.PodsToMigrate = int32(len(migrationPlan))
+	job.Details.PlanReason = planReason
 	lc.jobsMux.Unlock()
 
-	// If no migrations needed, return success
+	nodes := candidateNodeNames(job, clusterState)
+	moves, judge := lc.deps()
 	if len(migrationPlan) == 0 {
-		log.Printf("Loadbalancing job %s: Cluster is already balanced", job.ID)
+		if planReason == "" {
+			planReason = "cluster is already balanced for strategy " + job.Request.Strategy
+		}
+		log.Printf("Loadbalancing job %s: no move planned: %s", job.ID, planReason)
+		lc.judgeLoadbalanceEffect(job, judge, types.OperatorEffectSample{UnavailableReason: "no move planned: " + planReason}, nodes, nil, 0)
 		return nil
 	}
 
-	// Phase 3: Execute migrations
+	// Phase 3: before 실측(첫 이동 직전) → 이동
+	before := types.OperatorEffectSample{UnavailableReason: "loadbalance effect judge (metrics.k8s.io) is not configured"}
+	if judge != nil {
+		ctx, cancel := context.WithTimeout(job.ctx, 45*time.Second)
+		before = judge.CaptureLoadbalanceBefore(ctx, nodes)
+		cancel()
+	}
 	lc.jobsMux.Lock()
 	job.Status = types.LoadbalancingStatusExecuting
 	lc.jobsMux.Unlock()
 
-	if err := lc.executeMigrations(job, migrationPlan); err != nil {
-		return fmt.Errorf("failed to execute migrations: %w", err)
-	}
+	outcomes := lc.executeMigrations(job, moves, migrationPlan)
 
-	// Phase 4: Verify improvement
-	finalState, err := lc.analyzeClusterState(job)
-	if err != nil {
-		log.Printf("Warning: Failed to analyze final cluster state: %v", err)
-	} else {
-		improvement := lc.calculateImprovement(&job.Details.InitialState, finalState)
-		lc.jobsMux.Lock()
-		job.Details.ResourceImprovement = improvement
-		lc.metrics.AverageBalanceScore = finalState.BalanceScore
-		lc.jobsMux.Unlock()
-	}
-
+	// Phase 4: 효과 판정(마지막 이동 완료 뒤 전체 after 구간). 판정 중에도 job 은 executing 이다.
+	lc.judgeLoadbalanceEffect(job, judge, before, nodes, outcomes, len(migrationPlan))
 	return nil
+}
+
+// planCycle 은 측정 편차 모드(ImbalanceMinPoints>0, load_spreading)면 편차 계획을, 아니면 전략별 계획을 만든다.
+func (lc *LoadbalancingController) planCycle(job *LoadbalancingJob, state *types.ClusterState) ([]types.MigrationPlan, string, error) {
+	if job.Request.ImbalanceMinPoints > 0 && types.LoadbalancingStrategy(job.Request.Strategy) == types.StrategyLoadSpreading {
+		plan, reason := lc.calculateSpreadPlan(job, state)
+		return plan, reason, nil
+	}
+	plan, err := lc.calculateMigrationPlan(job, state)
+	return plan, "", err
 }
 
 // analyzeClusterState analyzes the current resource utilization of the cluster
@@ -294,6 +300,11 @@ func (lc *LoadbalancingController) analyzeClusterState(job *LoadbalancingJob) (*
 		nodeState, err := lc.getNodeState(ctx, node)
 		if err != nil {
 			log.Printf("Warning: Failed to get state for node %s: %v", node, err)
+			// v2.13 item 7: 측정하지 못한 노드는 0 으로 넣지 않고 빼며, 사유를 상태에 남긴다.
+			if clusterState.ExcludedNodes == nil {
+				clusterState.ExcludedNodes = map[string]string{}
+			}
+			clusterState.ExcludedNodes[node] = err.Error()
 			continue
 		}
 
@@ -302,7 +313,7 @@ func (lc *LoadbalancingController) analyzeClusterState(job *LoadbalancingJob) (*
 	}
 
 	// Calculate balance score
-	clusterState.BalanceScore = lc.calculateBalanceScore(clusterState)
+	clusterState.BalanceScore, clusterState.BalanceScoreBasis = lc.balanceScore(clusterState)
 
 	return clusterState, nil
 }
@@ -333,26 +344,28 @@ func (lc *LoadbalancingController) getNodeState(ctx context.Context, nodeName st
 		layer = ""
 	}
 
-	// Get GPU utilization for node
-	gpuPercent := int32(0)
+	// Get GPU utilization for node. 측정하지 못하면 GPUMeasured=false(값 0 은 측정값이 아님).
+	gpuPercent, gpuMeasured := int32(0), false
 	if gpuCapacity > 0 {
 		gpuUtil, err := lc.k8sClient.GetNodeGPUUtilization(ctx, nodeName)
 		if err == nil {
-			gpuPercent = gpuUtil
+			gpuPercent, gpuMeasured = gpuUtil, true
 		}
 	}
 
-	// Get Storage I/O metrics for AI/ML workloads
+	// Get Storage I/O metrics for AI/ML workloads. 측정하지 못하면 StorageMeasured=false.
 	storageReadMBps := int64(0)
 	storageWriteMBps := int64(0)
 	storageIOPS := int64(0)
 	storageUtilization := int32(0)
+	storageMeasured := false
 	readMBps, writeMBps, iops, util, err := lc.k8sClient.GetNodeStorageMetrics(ctx, nodeName)
 	if err == nil {
 		storageReadMBps = readMBps
 		storageWriteMBps = writeMBps
 		storageIOPS = iops
 		storageUtilization = util
+		storageMeasured = true
 	}
 
 	return &types.NodeState{
@@ -369,38 +382,91 @@ func (lc *LoadbalancingController) getNodeState(ctx context.Context, nodeName st
 		StorageWriteMBps:   storageWriteMBps,
 		StorageIOPS:        storageIOPS,
 		StorageUtilization: storageUtilization,
+		GPUMeasured:        gpuMeasured,
+		StorageMeasured:    storageMeasured,
 	}, nil
 }
 
-// calculateBalanceScore calculates a balance score (0-100) for the cluster
-// Higher score means more balanced
+// calculateBalanceScore calculates a balance score (0-100) for the cluster (higher is more balanced).
 func (lc *LoadbalancingController) calculateBalanceScore(state *types.ClusterState) float64 {
-	if len(state.Nodes) == 0 {
-		return 100.0
-	}
-
-	// Calculate coefficient of variation for each resource
-	cpuCV := lc.calculateCoefficientOfVariation(state.Nodes, "cpu")
-	memCV := lc.calculateCoefficientOfVariation(state.Nodes, "memory")
-	gpuCV := lc.calculateCoefficientOfVariation(state.Nodes, "gpu")
-	podCV := lc.calculateCoefficientOfVariation(state.Nodes, "pod")
-
-	// Calculate Storage I/O coefficient of variation for AI/ML workloads
-	storageReadCV := lc.calculateCoefficientOfVariation(state.Nodes, "storage_read")
-	storageWriteCV := lc.calculateCoefficientOfVariation(state.Nodes, "storage_write")
-	storageIOPSCV := lc.calculateCoefficientOfVariation(state.Nodes, "storage_iops")
-	storageCV := (storageReadCV + storageWriteCV + storageIOPSCV) / 3.0
-
-	// Lower CV means more balanced, convert to 0-100 score
-	// CV of 0 = 100 score, CV of 1 = 0 score
-	// Weight: CPU (20%), Memory (20%), GPU (15%), Pod (15%), Storage I/O (30%)
-	avgCV := 0.20*cpuCV + 0.20*memCV + 0.15*gpuCV + 0.15*podCV + 0.30*storageCV
-	score := math.Max(0, 100.0*(1.0-avgCV))
-
+	score, _ := lc.balanceScore(state)
 	return score
 }
 
-// calculateCoefficientOfVariation calculates the coefficient of variation for a resource
+// balanceScore 는 자원별 변동계수(CV)의 가중 평균으로 0-100 점수를 낸다. 가중치: CPU 20, Memory 20, GPU 15, Pod 15,
+// Storage I/O 30. v2.13 item 7: GPU·스토리지는 실측된 노드만으로 CV 를 계산하고, 실측 노드가 2개 미만이면 그 자원은
+// 점수에서 빼고 나머지 가중치로 정규화한다(미측정 = 0 으로 넣지 않는다). basis 에 쓴 자원과 뺀 자원을 남긴다.
+func (lc *LoadbalancingController) balanceScore(state *types.ClusterState) (float64, string) {
+	if len(state.Nodes) == 0 {
+		return 100.0, "no measured nodes"
+	}
+	type part struct {
+		name   string
+		weight float64
+		cv     func() (float64, []string)
+	}
+	parts := []part{
+		{"cpu", 0.20, func() (float64, []string) { return lc.measuredCV(state.Nodes, "cpu") }},
+		{"memory", 0.20, func() (float64, []string) { return lc.measuredCV(state.Nodes, "memory") }},
+		{"gpu", 0.15, func() (float64, []string) { return lc.measuredCV(state.Nodes, "gpu") }},
+		{"pod", 0.15, func() (float64, []string) { return lc.measuredCV(state.Nodes, "pod") }},
+		{"storage", 0.30, func() (float64, []string) {
+			r, miss := lc.measuredCV(state.Nodes, "storage_read")
+			w, _ := lc.measuredCV(state.Nodes, "storage_write")
+			i, _ := lc.measuredCV(state.Nodes, "storage_iops")
+			return (r + w + i) / 3.0, miss
+		}},
+	}
+	var used, excluded []string
+	sum, weights := 0.0, 0.0
+	for _, p := range parts {
+		cv, missing := p.cv()
+		measured := len(state.Nodes) - len(missing)
+		if measured < 2 && len(state.Nodes) >= 2 || measured == 0 {
+			excluded = append(excluded, fmt.Sprintf("%s(unmeasured on %s)", p.name, strings.Join(missing, ",")))
+			continue
+		}
+		if len(missing) > 0 {
+			used = append(used, fmt.Sprintf("%s(measured nodes only; unmeasured %s)", p.name, strings.Join(missing, ",")))
+		} else {
+			used = append(used, p.name)
+		}
+		sum += p.weight * cv
+		weights += p.weight
+	}
+	basis := "cv of " + strings.Join(used, ", ")
+	if len(excluded) > 0 {
+		basis += "; excluded " + strings.Join(excluded, ", ")
+	}
+	if weights == 0 {
+		return 100.0, basis
+	}
+	return math.Max(0, 100.0*(1.0-sum/weights)), basis
+}
+
+// measuredCV 는 그 자원을 실측한 노드만으로 CV 를 계산하고, 미측정 노드 이름을 돌려준다.
+func (lc *LoadbalancingController) measuredCV(nodes []types.NodeState, resourceType string) (float64, []string) {
+	var measured []types.NodeState
+	var missing []string
+	for _, n := range nodes {
+		ok := true
+		switch resourceType {
+		case "gpu":
+			ok = n.GPUMeasured
+		case "storage_read", "storage_write", "storage_iops", "storage_util":
+			ok = n.StorageMeasured
+		}
+		if ok {
+			measured = append(measured, n)
+		} else {
+			missing = append(missing, n.NodeName)
+		}
+	}
+	return lc.calculateCoefficientOfVariation(measured, resourceType), missing
+}
+
+// calculateCoefficientOfVariation calculates the coefficient of variation for a resource over the given nodes
+// (callers pass measured nodes only — see measuredCV).
 func (lc *LoadbalancingController) calculateCoefficientOfVariation(nodes []types.NodeState, resourceType string) float64 {
 	if len(nodes) == 0 {
 		return 0.0
@@ -430,28 +496,21 @@ func (lc *LoadbalancingController) calculateCoefficientOfVariation(nodes []types
 		values = append(values, val)
 	}
 
-	// Calculate mean
 	sum := 0.0
 	for _, v := range values {
 		sum += v
 	}
 	mean := sum / float64(len(values))
-
 	if mean == 0 {
 		return 0.0
 	}
-
-	// Calculate standard deviation
 	variance := 0.0
 	for _, v := range values {
 		diff := v - mean
 		variance += diff * diff
 	}
 	variance /= float64(len(values))
-	stdDev := math.Sqrt(variance)
-
-	// Coefficient of variation = stdDev / mean
-	return stdDev / mean
+	return math.Sqrt(variance) / mean
 }
 
 // calculateMigrationPlan calculates which pods should be migrated to which nodes
@@ -537,8 +596,8 @@ func (lc *LoadbalancingController) calculatePodCountPlan(job *LoadbalancingJob, 
 	// 작은 차이도 잡도록 1 로 한다.
 	threshold := int32(1)
 	if job.Request.Namespace == "" {
-		// cluster-wide: 50% 편차 이상만 imbalance 로 본다.
-		t := int32(math.Ceil(mean * 0.5))
+		// cluster-wide: 설정 비율(LOADBALANCE_POD_COUNT_THRESHOLD_RATIO, 기본 0.5) 이상 편차만 imbalance 로 본다.
+		t := int32(math.Ceil(mean * lc.defaults.PodCountThresholdRatio))
 		if t > threshold {
 			threshold = t
 		}
@@ -577,11 +636,8 @@ func (lc *LoadbalancingController) calculatePodCountPlan(job *LoadbalancingJob, 
 			continue
 		}
 
-		// 실제 옮길 Pod 선정: src 노드의 namespace-매칭 Pod 중 하나
-		pods, err := lc.k8sClient.ListPodsOnNode(ctx, src.Name)
-		if err != nil {
-			continue
-		}
+		// 실제 옮길 Pod 선정: src 노드의 namespace-매칭 Pod 중 하나(closed loop 실행기가 있으면 이동 가능 파드만)
+		pods := lc.candidatePods(ctx, src.Name, job.Request.Namespace)
 		var pickedPod *types.PodRef
 		for i := range pods {
 			p := pods[i]
@@ -636,7 +692,7 @@ func (lc *LoadbalancingController) calculateLoadSpreadingPlan(job *Loadbalancing
 		avgLoad := float64(node.CPUPercent+node.MemoryPercent) / 2.0
 		if avgLoad > float64(job.Request.CPUThreshold) {
 			overloadedNodes = append(overloadedNodes, node)
-		} else if avgLoad < 50.0 { // Nodes below 50% are considered underloaded
+		} else if avgLoad < float64(job.Request.UnderloadThreshold) { // 설정 underload_threshold(기본 50, config_defaults)
 			underloadedNodes = append(underloadedNodes, node)
 		}
 	}
@@ -653,20 +709,8 @@ func (lc *LoadbalancingController) calculateLoadSpreadingPlan(job *Loadbalancing
 			break
 		}
 
-		// Get pods on this node
-		pods, err := lc.k8sClient.ListPodsOnNode(ctx, sourceNode.NodeName)
-		if err != nil {
-			log.Printf("Warning: Failed to list pods on node %s: %v", sourceNode.NodeName, err)
-			continue
-		}
-
-		// Filter pods based on namespace (if specified)
-		filteredPods := make([]types.PodRef, 0)
-		for _, pod := range pods {
-			if job.Request.Namespace == "" || pod.Namespace == job.Request.Namespace {
-				filteredPods = append(filteredPods, pod)
-			}
-		}
+		// Get pods on this node (closed loop 실행기가 있으면 이동 가능 파드만, namespace 필터 반영)
+		filteredPods := lc.candidatePods(ctx, sourceNode.NodeName, job.Request.Namespace)
 
 		// Try to migrate some pods
 		for _, pod := range filteredPods {
@@ -682,8 +726,9 @@ func (lc *LoadbalancingController) calculateLoadSpreadingPlan(job *Loadbalancing
 				PodNamespace: pod.Namespace,
 				SourceNode:   sourceNode.NodeName,
 				TargetNode:   targetNode,
-				Reason:       fmt.Sprintf("Source node overloaded (%.1f%%), target node underloaded", float64(sourceNode.CPUPercent+sourceNode.MemoryPercent)/2.0),
-				Priority:     int32(100 - migrationsCount),
+				Reason: fmt.Sprintf("Source node overloaded (%.1f%% > %d%%), target node %s underloaded (< %d%%)",
+					float64(sourceNode.CPUPercent+sourceNode.MemoryPercent)/2.0, job.Request.CPUThreshold, targetNode, job.Request.UnderloadThreshold),
+				Priority: int32(100 - migrationsCount),
 			})
 
 			migrationsCount++
@@ -740,9 +785,17 @@ func (lc *LoadbalancingController) calculateStorageIOBalancedPlan(job *Loadbalan
 	ctx := context.Background()
 	plan := make([]types.MigrationPlan, 0)
 
-	// Sort nodes by total Storage I/O (highest first)
-	sortedNodes := make([]types.NodeState, len(state.Nodes))
-	copy(sortedNodes, state.Nodes)
+	// v2.13 item 7: 스토리지 I/O 를 실측한 노드만 비교한다(미측정 노드를 "I/O 0 = 여유" 목적지로 쓰지 않는다).
+	sortedNodes := make([]types.NodeState, 0, len(state.Nodes))
+	for _, n := range state.Nodes {
+		if n.StorageMeasured {
+			sortedNodes = append(sortedNodes, n)
+		}
+	}
+	if len(sortedNodes) < 2 {
+		log.Printf("Loadbalancing: storage I/O measured on %d node(s); storage_io_balanced needs 2+ measured nodes, no plan", len(sortedNodes))
+		return plan, nil
+	}
 	sort.Slice(sortedNodes, func(i, j int) bool {
 		ioI := sortedNodes[i].StorageReadMBps + sortedNodes[i].StorageWriteMBps
 		ioJ := sortedNodes[j].StorageReadMBps + sortedNodes[j].StorageWriteMBps
@@ -776,20 +829,11 @@ func (lc *LoadbalancingController) calculateStorageIOBalancedPlan(job *Loadbalan
 			break
 		}
 
-		pods, err := lc.k8sClient.ListPodsOnNode(ctx, sourceNode.NodeName)
-		if err != nil {
-			log.Printf("Warning: Failed to list pods on node %s: %v", sourceNode.NodeName, err)
-			continue
-		}
+		pods := lc.candidatePods(ctx, sourceNode.NodeName, job.Request.Namespace)
 
 		for _, pod := range pods {
 			if migrationsCount >= int(job.Request.MaxMigrationsPerCycle) {
 				break
-			}
-
-			// Skip if namespace filter specified and doesn't match
-			if job.Request.Namespace != "" && pod.Namespace != job.Request.Namespace {
-				continue
 			}
 
 			// Find target node with lowest I/O
@@ -826,19 +870,21 @@ func (lc *LoadbalancingController) calculateStorageAwareWeightedPlan(job *Loadba
 	scoredNodes := make([]nodeScore, 0, len(state.Nodes))
 
 	for _, node := range state.Nodes {
-		// Normalize metrics (0-1 scale)
-		cpuNorm := float64(node.CPUPercent) / 100.0
-		memNorm := float64(node.MemoryPercent) / 100.0
-		gpuNorm := float64(node.GPUPercent) / 100.0
-
-		// Normalize Storage I/O based on thresholds
-		readNorm := float64(node.StorageReadMBps) / float64(job.Request.StorageReadThreshold)
-		writeNorm := float64(node.StorageWriteMBps) / float64(job.Request.StorageWriteThreshold)
-		iopsNorm := float64(node.StorageIOPS) / float64(job.Request.StorageIOPSThreshold)
-		storageNorm := (readNorm + writeNorm + iopsNorm) / 3.0
-
-		// Weighted score: CPU (25%), Memory (25%), GPU (20%), Storage I/O (30%)
-		score := 0.25*cpuNorm + 0.25*memNorm + 0.20*gpuNorm + 0.30*storageNorm
+		// Normalize metrics (0-1 scale). v2.13 item 7: 미측정 GPU·스토리지는 0 으로 넣지 않고 그 항목을 빼고
+		// 남은 가중치로 정규화한다.
+		score, weights := 0.25*float64(node.CPUPercent)/100.0+0.25*float64(node.MemoryPercent)/100.0, 0.50
+		if node.GPUMeasured {
+			score += 0.20 * float64(node.GPUPercent) / 100.0
+			weights += 0.20
+		}
+		if node.StorageMeasured {
+			readNorm := float64(node.StorageReadMBps) / float64(job.Request.StorageReadThreshold)
+			writeNorm := float64(node.StorageWriteMBps) / float64(job.Request.StorageWriteThreshold)
+			iopsNorm := float64(node.StorageIOPS) / float64(job.Request.StorageIOPSThreshold)
+			score += 0.30 * (readNorm + writeNorm + iopsNorm) / 3.0
+			weights += 0.30
+		}
+		score /= weights
 
 		scoredNodes = append(scoredNodes, nodeScore{node: node, score: score})
 	}
@@ -848,14 +894,14 @@ func (lc *LoadbalancingController) calculateStorageAwareWeightedPlan(job *Loadba
 		return scoredNodes[i].score > scoredNodes[j].score
 	})
 
-	// Identify overloaded and underloaded nodes (threshold: score > 0.8 or < 0.4)
+	// Identify overloaded and underloaded nodes (설정 LOADBALANCE_WEIGHTED_OVERLOAD/UNDERLOAD_SCORE, 기본 0.8/0.4)
 	overloadedNodes := make([]nodeScore, 0)
 	underloadedNodes := make([]nodeScore, 0)
 
 	for _, ns := range scoredNodes {
-		if ns.score > 0.8 {
+		if ns.score > lc.defaults.WeightedOverload {
 			overloadedNodes = append(overloadedNodes, ns)
-		} else if ns.score < 0.4 {
+		} else if ns.score < lc.defaults.WeightedUnderload {
 			underloadedNodes = append(underloadedNodes, ns)
 		}
 	}
@@ -872,20 +918,11 @@ func (lc *LoadbalancingController) calculateStorageAwareWeightedPlan(job *Loadba
 			break
 		}
 
-		pods, err := lc.k8sClient.ListPodsOnNode(ctx, source.node.NodeName)
-		if err != nil {
-			log.Printf("Warning: Failed to list pods on node %s: %v", source.node.NodeName, err)
-			continue
-		}
+		pods := lc.candidatePods(ctx, source.node.NodeName, job.Request.Namespace)
 
 		for _, pod := range pods {
 			if migrationsCount >= int(job.Request.MaxMigrationsPerCycle) {
 				break
-			}
-
-			// Skip if namespace filter specified and doesn't match
-			if job.Request.Namespace != "" && pod.Namespace != job.Request.Namespace {
-				continue
 			}
 
 			// Target: lowest scored node
@@ -896,9 +933,9 @@ func (lc *LoadbalancingController) calculateStorageAwareWeightedPlan(job *Loadba
 				PodNamespace: pod.Namespace,
 				SourceNode:   source.node.NodeName,
 				TargetNode:   target.node.NodeName,
-				Reason: fmt.Sprintf("Weighted score %.2f > 0.8 (CPU: %d%%, Mem: %d%%, GPU: %d%%, Storage I/O: %dMB/s)",
-					source.score, source.node.CPUPercent, source.node.MemoryPercent,
-					source.node.GPUPercent, source.node.StorageReadMBps+source.node.StorageWriteMBps),
+				Reason: fmt.Sprintf("Weighted score %.2f > %.2f (CPU: %d%%, Mem: %d%%, GPU measured=%v %d%%, Storage measured=%v %dMB/s)",
+					source.score, lc.defaults.WeightedOverload, source.node.CPUPercent, source.node.MemoryPercent,
+					source.node.GPUMeasured, source.node.GPUPercent, source.node.StorageMeasured, source.node.StorageReadMBps+source.node.StorageWriteMBps),
 				Priority:             int32(100 - migrationsCount),
 				EstimatedImprovement: source.score - target.score,
 			})
@@ -910,83 +947,86 @@ func (lc *LoadbalancingController) calculateStorageAwareWeightedPlan(job *Loadba
 	return plan, nil
 }
 
-// executeMigrations executes the migration plan
-func (lc *LoadbalancingController) executeMigrations(job *LoadbalancingJob, plan []types.MigrationPlan) error {
-	results := make([]types.MigrationResult, 0)
+// executeMigrations executes the migration plan.
+//
+// v2.13 item 7: 각 이동은 LoadbalanceMoveExecutor 로 migration closed loop(ActionPlan → cooldown·안티 진동·P3·P6)를
+// 거쳐 실행되고 최종 상태까지 기다린다. ActionResult succeeded 일 때만 성공으로 센다. 실행기가 없으면 이동하지 않고
+// skipped 로 남긴다(MigrationController 직접 호출로 cooldown/안티 진동을 우회하지 않는다).
+func (lc *LoadbalancingController) executeMigrations(job *LoadbalancingJob, moves LoadbalanceMoveExecutor, plan []types.MigrationPlan) []LoadbalanceMoveOutcome {
+	results := make([]types.MigrationResult, 0, len(plan))
+	outcomes := make([]LoadbalanceMoveOutcome, 0, len(plan))
 
-	// Sort plan by priority
 	sort.Slice(plan, func(i, j int) bool {
 		return plan[i].Priority > plan[j].Priority
 	})
 
-	// Execute migrations
+	lc.jobsMux.RLock()
+	cycle := job.cycle
+	lc.jobsMux.RUnlock()
 	for _, migration := range plan {
 		startTime := time.Now()
-
-		// Create migration request
-		migReq := &types.MigrationRequest{
-			PodName:      migration.PodName,
-			PodNamespace: migration.PodNamespace,
-			SourceNode:   migration.SourceNode,
-			TargetNode:   migration.TargetNode,
-			PreservePV:   job.Request.PreservePV,
-			Timeout:      600, // 10 minutes
+		var out LoadbalanceMoveOutcome
+		if moves == nil {
+			out = LoadbalanceMoveOutcome{Status: "skipped", Reason: "migration closed loop is not configured (MIGRATION_CLOSED_LOOP_ENABLED=true required); " +
+				"loadbalance does not migrate around the closed loop cooldown / anti-oscillation guard"}
+		} else {
+			out = moves.ExecuteMove(job.ctx, LoadbalanceMove{JobID: job.ID, Cycle: cycle, Plan: migration, TriggerResource: job.Request.TriggerResource})
 		}
-
-		// Execute migration via migration controller
-		migrationResp, err := lc.migrationController.StartMigration(migReq)
-
 		endTime := time.Now()
-		duration := endTime.Sub(startTime).Seconds()
-
-		migrationID := ""
-		if migrationResp != nil {
-			migrationID = migrationResp.MigrationID
+		if out.FinishedAt.IsZero() {
+			out.FinishedAt = endTime
 		}
-
+		out.fillMove(migration)
+		status := moveResultStatus(out)
 		result := types.MigrationResult{
-			MigrationID:  migrationID,
+			MigrationID:  out.ActionID,
+			ActionID:     out.ActionID,
+			ActionStatus: out.Status,
 			PodName:      migration.PodName,
 			PodNamespace: migration.PodNamespace,
 			SourceNode:   migration.SourceNode,
 			TargetNode:   migration.TargetNode,
+			Status:       status,
 			StartTime:    startTime,
 			EndTime:      endTime,
-			Duration:     duration,
+			Duration:     endTime.Sub(startTime).Seconds(),
 		}
+		if status != "success" {
+			result.ErrorMessage = out.Reason
+		}
+		log.Printf("trace_id=%s Loadbalancing %s move %s/%s %s -> %s: %s (action %s status=%s) %s", orDash(out.TraceID), job.ID,
+			migration.PodNamespace, migration.PodName, migration.SourceNode, migration.TargetNode, status, orDash(out.ActionID), out.Status, out.Reason)
 
-		if err != nil {
-			result.Status = "failed"
-			result.ErrorMessage = err.Error()
-			log.Printf("Migration failed: %s/%s from %s to %s: %v",
-				migration.PodNamespace, migration.PodName,
-				migration.SourceNode, migration.TargetNode, err)
-
-			lc.jobsMux.Lock()
-			job.Details.FailedMigrations++
-			lc.metrics.FailedMigrations++
-			lc.jobsMux.Unlock()
-		} else {
-			result.Status = "success"
-			log.Printf("Migration succeeded: %s/%s from %s to %s",
-				migration.PodNamespace, migration.PodName,
-				migration.SourceNode, migration.TargetNode)
-
-			lc.jobsMux.Lock()
+		lc.jobsMux.Lock()
+		switch status {
+		case "success":
 			job.Details.SuccessfulMigrations++
 			lc.metrics.SuccessfulMigrations++
 			lc.metrics.TotalMigrationsExecuted++
-			lc.jobsMux.Unlock()
+		case "failed":
+			job.Details.FailedMigrations++
+			lc.metrics.FailedMigrations++
+			lc.metrics.TotalMigrationsExecuted++
+		default:
+			job.Details.SkippedMigrations++
+			lc.metrics.SkippedMigrations++
 		}
-
 		results = append(results, result)
+		job.Details.ExecutedMigrations = append([]types.MigrationResult(nil), results...)
+		lc.jobsMux.Unlock()
+		outcomes = append(outcomes, out)
+		if job.ctx.Err() != nil {
+			break
+		}
 	}
+	return outcomes
+}
 
-	lc.jobsMux.Lock()
-	job.Details.ExecutedMigrations = results
-	lc.jobsMux.Unlock()
-
-	return nil
+func orDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
 }
 
 // calculateImprovement calculates the improvement in resource utilization
@@ -1010,10 +1050,77 @@ func (lc *LoadbalancingController) calculateImprovement(before, after *types.Clu
 	}
 }
 
+// cloneLoadbalancingDetails returns a deep copy of d so callers outside the lock
+// cannot race with executeLoadbalancing which appends to ExecutedMigrations,
+// PlannedMigrations, and sets ResourceImprovement under jobsMux.Lock.
+func cloneLoadbalancingDetails(d *types.LoadbalancingDetails) *types.LoadbalancingDetails {
+	if d == nil {
+		return nil
+	}
+	c := *d // shallow copy — scalar fields + value-type stats
+	if d.UpdatedAt != nil {
+		t := *d.UpdatedAt
+		c.UpdatedAt = &t
+	}
+	if d.CompletedAt != nil {
+		t := *d.CompletedAt
+		c.CompletedAt = &t
+	}
+	// InitialState.Nodes is a []NodeState slice (value elements — no sub-slices/maps).
+	if d.InitialState.Nodes != nil {
+		nodes := make([]types.NodeState, len(d.InitialState.Nodes))
+		copy(nodes, d.InitialState.Nodes)
+		c.InitialState.Nodes = nodes
+	}
+	// PlannedMigrations: populated during analysis.
+	if d.PlannedMigrations != nil {
+		c.PlannedMigrations = make([]types.MigrationPlan, len(d.PlannedMigrations))
+		copy(c.PlannedMigrations, d.PlannedMigrations)
+	}
+	// ExecutedMigrations: appended to during execution.
+	if d.ExecutedMigrations != nil {
+		c.ExecutedMigrations = make([]types.MigrationResult, len(d.ExecutedMigrations))
+		copy(c.ExecutedMigrations, d.ExecutedMigrations)
+	}
+	if d.InitialState.ExcludedNodes != nil {
+		m := make(map[string]string, len(d.InitialState.ExcludedNodes))
+		for k, v := range d.InitialState.ExcludedNodes {
+			m[k] = v
+		}
+		c.InitialState.ExcludedNodes = m
+	}
+	if d.ConfigDefaults != nil {
+		m := make(map[string]string, len(d.ConfigDefaults))
+		for k, v := range d.ConfigDefaults {
+			m[k] = v
+		}
+		c.ConfigDefaults = m
+	}
+	if d.RollbackMigrations != nil {
+		c.RollbackMigrations = make([]types.MigrationResult, len(d.RollbackMigrations))
+		copy(c.RollbackMigrations, d.RollbackMigrations)
+	}
+	c.Effect = d.Effect.Clone()
+	// ResourceImprovement is a pointer to a pure-scalar struct.
+	if d.ResourceImprovement != nil {
+		ri := *d.ResourceImprovement
+		c.ResourceImprovement = &ri
+	}
+	return &c
+}
+
 // GetLoadbalancingJob retrieves a loadbalancing job by ID
 func (lc *LoadbalancingController) GetLoadbalancingJob(jobID string) (*types.LoadbalancingResponse, error) {
 	lc.jobsMux.RLock()
 	job, exists := lc.jobs[jobID]
+	var details *types.LoadbalancingDetails
+	var status types.LoadbalancingStatus
+	var id string
+	if exists {
+		details = cloneLoadbalancingDetails(job.Details)
+		status = job.Status
+		id = job.ID
+	}
 	lc.jobsMux.RUnlock()
 
 	if !exists {
@@ -1021,10 +1128,10 @@ func (lc *LoadbalancingController) GetLoadbalancingJob(jobID string) (*types.Loa
 	}
 
 	return &types.LoadbalancingResponse{
-		LoadbalancingID: job.ID,
-		Status:          job.Status,
-		Message:         lc.getStatusMessage(job.Status),
-		Details:         job.Details,
+		LoadbalancingID: id,
+		Status:          status,
+		Message:         lc.getStatusMessage(status),
+		Details:         details,
 	}, nil
 }
 
@@ -1039,7 +1146,7 @@ func (lc *LoadbalancingController) ListLoadbalancingJobs() []*types.Loadbalancin
 			LoadbalancingID: job.ID,
 			Status:          job.Status,
 			Message:         lc.getStatusMessage(job.Status),
-			Details:         job.Details,
+			Details:         cloneLoadbalancingDetails(job.Details),
 		})
 	}
 	return result

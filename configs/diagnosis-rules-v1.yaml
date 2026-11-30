@@ -1,0 +1,13 @@
+version: diagnosis-rules-v1
+# 코어 4종 (스펙 §7.5)
+tier_mismatch_queue_depth: 10
+stage_transfer_bytes: 1048576
+storage_wait_ratio: 0.2
+fsync_latency_ms: 10
+# 원인 metric 8종 중 나머지 임계값 (P7). 값이 없으면 기본값이 적용된다.
+rw_amplification: 2
+reread_discard_ratio: 0.3
+small_file_ratio: 0.5
+metadata_ops: 1000
+temp_space_peak_bytes: 1073741824
+decompression_expansion_ratio: 3

@@ -1,0 +1,14 @@
+# KETI gluesys mock server (v2.13, TEST ONLY) — KETI-assumed Gluesys API, NOT a Gluesys component.
+FROM golang:1.21-alpine AS builder
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o gluesys-mock-server ./cmd/gluesys-mock-server
+
+FROM alpine:3.20
+RUN adduser -D -u 65532 mock
+COPY --from=builder /app/gluesys-mock-server /usr/local/bin/gluesys-mock-server
+USER 65532
+EXPOSE 8090
+ENTRYPOINT ["/usr/local/bin/gluesys-mock-server"]

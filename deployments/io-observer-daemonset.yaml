@@ -1,0 +1,71 @@
+# io-observer 노드 에이전트 (v2.9 관측형 I/O 수집, v2.10 최소 권한).
+# 파드별 cgroup io.stat/io.pressure, bpftrace(syscall·vfs·block), fanotify mount mark, /sys/block 카운터를
+# :9465로 제공한다. 웹훅이 주입한 keti-io-observer 사이드카가 HOST_IP:9465(hostPort)로 조회한다.
+# 이미지가 반입된 노드(패키지 scripts/io-observer-node-gate.sh가 keti.apollo/io-observer-image=present 라벨 부여)에만 배치한다.
+# 권한(v2.10 재산정, docs C11): privileged·hostNetwork 없이 capability만 준다.
+#   hostPID                 타 파드 프로세스의 /proc/<pid>/{io,mountinfo,root}·cgroup.procs→pid 매핑, 호스트 netns 주소(/proc/1/net)
+#   SYS_ADMIN               fanotify_init(FAN_MARK_MOUNT), 커널별 bpf()·perf_event_open 허용 조건
+#   BPF, PERFMON            bpftrace 프로그램 적재·tracepoint/kfunc 부착(5.8+)
+#   SYS_PTRACE              타 프로세스 /proc/<pid>/io·root 접근(ptrace 접근 검사)
+#   SYS_RESOURCE            BPF 맵 memlock(5.11 미만 커널)
+#   DAC_READ_SEARCH         다른 uid 소유 0400 파일(/proc/<pid>/io 등) 읽기
+# Lustre 위임(호스트 lfs, nsenter)은 기본 경로에 없다 — 비상 경로에서만 manifests/io-observer-lustre-emergency 패치로 추가한다.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: keti-io-observer
+  namespace: keti
+  labels: {app: keti-io-observer}
+spec:
+  selector:
+    matchLabels: {app: keti-io-observer}
+  template:
+    metadata:
+      labels:
+        app: keti-io-observer
+        keti-ai-storage-injection: disabled
+    spec:
+      hostPID: true
+      nodeSelector:
+        keti.apollo/io-observer-image: present
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: agent
+        image: keti-io-observer:v2.10-20261012
+        imagePullPolicy: IfNotPresent
+        args: ["--mode=node"]
+        ports:
+        - {name: agent, containerPort: 9465, hostPort: 9465, protocol: TCP}
+        env:
+        - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+        - {name: LISTEN_ADDR, value: ":9465"}
+        - {name: HOST_PROC, value: "/proc"}
+        - {name: HOST_CGROUP, value: "/host/sys/fs/cgroup"}   # 컨테이너 cgroupns가 아닌 호스트 cgroup 트리
+        - {name: HOST_SYS_BLOCK, value: "/sys/block"}
+        - {name: HOST_ROOT, value: "/host"}
+        - {name: BPF_INTERVAL_SECONDS, value: "2"}
+        # 환경 프로필(미측정 사유 문구). ConfigMap keti-env-profile이 없거나 키가 없으면 일반 사유를 쓴다.
+        - {name: IO_OBSERVER_REASON_CALIBRATION, valueFrom: {configMapKeyRef: {name: keti-env-profile, key: IO_OBSERVER_REASON_CALIBRATION, optional: true}}}
+        - {name: IO_OBSERVER_REASON_TOPOLOGY, valueFrom: {configMapKeyRef: {name: keti-env-profile, key: IO_OBSERVER_REASON_TOPOLOGY, optional: true}}}
+        securityContext:
+          privileged: false
+          capabilities:
+            drop: ["ALL"]
+            add: ["SYS_ADMIN", "BPF", "PERFMON", "SYS_PTRACE", "SYS_RESOURCE", "DAC_READ_SEARCH"]
+          # containerd 기본 AppArmor 프로필은 다른 프로필 프로세스의 ptrace read(/proc/<pid>/io)를 막는다.
+          appArmorProfile: {type: Unconfined}
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: "1", memory: 512Mi}
+        readinessProbe:
+          httpGet: {path: /healthz, port: 9465}
+          periodSeconds: 10
+        volumeMounts:
+        - {name: tracefs, mountPath: /sys/kernel/tracing, readOnly: true}
+        - {name: host, mountPath: /host, readOnly: true, mountPropagation: HostToContainer}
+        - {name: modules, mountPath: /lib/modules, readOnly: true}
+      volumes:
+      - {name: tracefs, hostPath: {path: /sys/kernel/tracing}}
+      - {name: host, hostPath: {path: /}}
+      - {name: modules, hostPath: {path: /lib/modules}}

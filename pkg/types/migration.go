@@ -1,3 +1,7 @@
+// Package types는 마이그레이션 요청과 응답 모델을 정의한다.
+//
+// Author: 미정 <미정>
+// Created: 2026-09-02
 package types
 
 import "time"
@@ -38,14 +42,17 @@ type MigrationRequest struct {
 	QueueLabel         string                 `json:"queue_label,omitempty"`
 	StorageAnnotations map[string]string      `json:"storage_annotations,omitempty"`
 	PolicyAnnotations  map[string]string      `json:"policy_annotations,omitempty"`
+	Context            *ContextEnvelopeV1     `json:"context,omitempty"`
 }
 
 // MigrationResponse represents the response for a migration request
 type MigrationResponse struct {
-	MigrationID string            `json:"migration_id"`
-	Status      MigrationStatus   `json:"status"`
-	Message     string            `json:"message"`
-	Details     *MigrationDetails `json:"details,omitempty"`
+	MigrationID     string            `json:"migration_id"`
+	Status          MigrationStatus   `json:"status"`
+	Message         string            `json:"message"`
+	Details         *MigrationDetails `json:"details,omitempty"`
+	ContextID       string            `json:"context_id,omitempty"`
+	ContextRevision int64             `json:"context_revision,omitempty"`
 }
 
 // MigrationStatus represents the current status of a migration
@@ -57,6 +64,9 @@ const (
 	MigrationStatusCompleted MigrationStatus = "completed"
 	MigrationStatusFailed    MigrationStatus = "failed"
 	MigrationStatusCancelled MigrationStatus = "cancelled"
+	// MigrationStatusRejected marks a migration refused before execution because the target is
+	// unsupported (e.g. a controller-managed pod). No side effects run for a rejected migration.
+	MigrationStatusRejected MigrationStatus = "rejected"
 )
 
 // MigrationDetails contains detailed information about the migration process
@@ -82,6 +92,45 @@ type MigrationDetails struct {
 	CurrentStage string            `json:"current_stage,omitempty"`
 	StageHistory []StageTransition `json:"stage_history,omitempty"`
 	ErrorMessage string            `json:"error_message,omitempty"`
+
+	// v2.13 soft reservation (2PC): reservation id and the node it holds (may differ from the
+	// requested target after the same-rack fallback).
+	ReservationID string `json:"reservation_id,omitempty"`
+	ReservedNode  string `json:"reserved_node,omitempty"`
+	// v2.13 Kueue A: name of the Kueue Job that runs the moved training (empty for bare-pod moves).
+	KueueJobName string `json:"kueue_job_name,omitempty"`
+	// v2.13 bundle 3 item 5: 이동 작업 CPU·대역폭 상한 기록(MIGRATION_WORK_CAPS_ENABLED=true 일 때만).
+	WorkCaps *WorkCapsRecord `json:"work_caps,omitempty"`
+}
+
+// WorkCapsRecord 는 이동 작업 보조 컨테이너에 건 상한과 그 적용 여부다(v2.13 bundle 3 item 5).
+// AppliedTo 는 상한을 실제로 건 보조 파드(<ns>/<name>)이고, 비어 있으면 Notes 에 사유가 있다.
+// BandwidthLayers: tool=applied(...)|unavailable(사유), cni_annotation=applied(...)|unavailable(사유).
+type WorkCapsRecord struct {
+	Enabled         bool              `json:"enabled"`
+	CPULimit        string            `json:"cpu_limit,omitempty"`
+	MemoryLimit     string            `json:"memory_limit,omitempty"`
+	BandwidthMbps   int64             `json:"bandwidth_mbps,omitempty"`
+	AppliedTo       []string          `json:"applied_to"`
+	BandwidthLayers map[string]string `json:"bandwidth_layers,omitempty"`
+	Notes           []string          `json:"notes,omitempty"`
+}
+
+// Clone 은 깊은 복사다.
+func (r *WorkCapsRecord) Clone() *WorkCapsRecord {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	c.AppliedTo = append([]string{}, r.AppliedTo...)
+	c.Notes = append([]string(nil), r.Notes...)
+	if r.BandwidthLayers != nil {
+		c.BandwidthLayers = make(map[string]string, len(r.BandwidthLayers))
+		for k, v := range r.BandwidthLayers {
+			c.BandwidthLayers[k] = v
+		}
+	}
+	return &c
 }
 
 type StageTransition struct {

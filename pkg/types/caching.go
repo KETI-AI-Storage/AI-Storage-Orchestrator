@@ -18,7 +18,8 @@ type CachingRequest struct {
 	// Options: "nvme" (fastest), "ssd" (fast), "hdd" (slow), "auto" (policy decides)
 	TargetTier StorageTier `json:"target_tier" binding:"required"`
 
-	// CacheSize is the maximum cache size (e.g., "10Gi", "100Gi")
+	// CacheSize, when given, is the cache claim's requested size (a quantity >= the source claim's request);
+	// empty => the source claim's requested size (v2.13 item 7: no size is invented).
 	CacheSize string `json:"cache_size,omitempty"`
 
 	// CachePolicy defines the eviction policy
@@ -31,7 +32,7 @@ type CachingRequest struct {
 	// Priority determines cache priority (higher = more important)
 	Priority int32 `json:"priority,omitempty"` // default: 0
 
-	// Prefetch enables proactive data loading before it's needed
+	// Prefetch is accepted for compatibility and ignored: every cache is created by copying the source claim (v2.13 item 7).
 	Prefetch bool `json:"prefetch,omitempty"`
 
 	// WorkloadSelector targets specific workloads that will use this cache
@@ -39,6 +40,15 @@ type CachingRequest struct {
 
 	// Reason for caching (for auditing)
 	Reason string `json:"reason,omitempty"`
+
+	// v2.13 item 7: KETI-local cache = a copy of the source claim into a new cache claim on the target tier.
+	// WorkloadName names the cache claim (BuildPVCName(workload, cache) = "<workload>-cache"); empty => "<source_pvc>-cache".
+	WorkloadName string `json:"workload_name,omitempty"`
+	// WorkloadPod is the running pod that reads the source claim (the copy pod is placed on its node so a
+	// ReadWriteOnce source can be mounted read-only next to it). Optional.
+	WorkloadPod string `json:"workload_pod,omitempty"`
+	// TraceID ties the [P6] caching line to the workload trace (optional).
+	TraceID string `json:"trace_id,omitempty"`
 }
 
 // WorkloadSelector selects workloads that will benefit from this cache
@@ -92,28 +102,28 @@ const (
 
 // CachingResponse represents the response after initiating caching
 type CachingResponse struct {
-	CacheID string         `json:"cache_id"`
-	Status  CachingStatus  `json:"status"`
-	Message string         `json:"message,omitempty"`
-	Details *CacheDetails  `json:"details,omitempty"`
+	CacheID string        `json:"cache_id"`
+	Status  CachingStatus `json:"status"`
+	Message string        `json:"message,omitempty"`
+	Details *CacheDetails `json:"details,omitempty"`
 }
 
 // CachingStatus represents the status of a caching operation
 type CachingStatus string
 
 const (
-	CachingStatusPending    CachingStatus = "pending"
-	CachingStatusLoading    CachingStatus = "loading"    // Data being loaded into cache
-	CachingStatusActive     CachingStatus = "active"     // Cache is active and serving
-	CachingStatusEvicting   CachingStatus = "evicting"   // Cache is being evicted
-	CachingStatusInactive   CachingStatus = "inactive"   // Cache is disabled
-	CachingStatusFailed     CachingStatus = "failed"
+	CachingStatusPending  CachingStatus = "pending"
+	CachingStatusLoading  CachingStatus = "loading"  // Data being loaded into cache
+	CachingStatusActive   CachingStatus = "active"   // Cache is active and serving
+	CachingStatusEvicting CachingStatus = "evicting" // Cache is being evicted
+	CachingStatusInactive CachingStatus = "inactive" // Cache is disabled
+	CachingStatusFailed   CachingStatus = "failed"
 )
 
 // CacheDetails contains detailed information about a cache
 type CacheDetails struct {
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 
 	// Source information
 	SourcePVC       string `json:"source_pvc"`
@@ -122,68 +132,117 @@ type CacheDetails struct {
 	SourceSizeBytes int64  `json:"source_size_bytes"`
 
 	// Cache configuration
-	TargetTier    StorageTier         `json:"target_tier"`
-	CachePolicy   CacheEvictionPolicy `json:"cache_policy"`
-	CacheSizeBytes int64              `json:"cache_size_bytes"`
-	TTLSeconds    int64               `json:"ttl_seconds,omitempty"`
-	Priority      int32               `json:"priority"`
+	TargetTier     StorageTier         `json:"target_tier"`
+	CachePolicy    CacheEvictionPolicy `json:"cache_policy"`
+	CacheSizeBytes int64               `json:"cache_size_bytes"`
+	TTLSeconds     int64               `json:"ttl_seconds,omitempty"`
+	Priority       int32               `json:"priority"`
 
 	// Cache statistics
 	Stats *CacheStats `json:"stats,omitempty"`
 
 	// Error message if failed
 	ErrorMessage string `json:"error_message,omitempty"`
+
+	// v2.13 item 7: the copy action and its measured result.
+	WorkloadName      string           `json:"workload_name,omitempty"`
+	WorkloadPod       string           `json:"workload_pod,omitempty"`
+	CacheClaim        string           `json:"cache_claim,omitempty"`         // <namespace>/<name>
+	CacheStorageClass string           `json:"cache_storage_class,omitempty"` // from the tier mapping (provisioning.tier_storage_classes)
+	CacheClaimPhase   string           `json:"cache_claim_phase,omitempty"`
+	CopyPod           string           `json:"copy_pod,omitempty"`
+	Copy              *CacheCopyResult `json:"copy,omitempty"`
+	// WorkloadMount states that the cache claim is NOT mounted into the running workload.
+	WorkloadMount string `json:"workload_mount,omitempty"`
+	// WorkloadEffect is "not_judged: ..." — the workload-level I/O effect needs the cache mounted (restart/migration).
+	WorkloadEffect string            `json:"workload_effect,omitempty"`
+	EffectState    string            `json:"effect_state,omitempty"`
+	Effect         *OperatorEffectV1 `json:"effect,omitempty"`
+
+	// v2.13 bundle 3 item 5: 복사 파드에 건 CPU·대역폭 상한(MIGRATION_WORK_CAPS_ENABLED=true 일 때만).
+	WorkCaps *WorkCapsRecord `json:"work_caps,omitempty"`
 }
 
-// CacheStats contains cache performance statistics
+// CacheCopyResult is the measured result of copying the source claim into the cache claim (printed as JSON by the copy pod).
+type CacheCopyResult struct {
+	Files int64 `json:"files"`
+	Bytes int64 `json:"bytes"`
+	// CopySeconds / VerifySeconds are measured inside the copy pod (monotonic clock).
+	CopySeconds   float64 `json:"copy_seconds"`
+	VerifySeconds float64 `json:"verify_seconds"`
+	// ThroughputBytesPerSec = Bytes / CopySeconds (copy phase only); 0 when CopySeconds is 0.
+	ThroughputBytesPerSec float64 `json:"throughput_bytes_per_sec"`
+	// Manifests: sha256 of the sorted lines "<relative path>\t<size>\t<sha256>\n" of every regular file, computed while
+	// copying (source side) and again by re-reading the cache side.
+	SourceManifestSHA256 string   `json:"source_manifest_sha256"`
+	CacheManifestSHA256  string   `json:"cache_manifest_sha256"`
+	MismatchedFiles      int64    `json:"mismatched_files"`
+	MismatchExamples     []string `json:"mismatch_examples,omitempty"`
+	Verified             bool     `json:"verified"`
+	VerifyMethod         string   `json:"verify_method,omitempty"`
+	Image                string   `json:"image,omitempty"`
+	Node                 string   `json:"node,omitempty"`
+	// PodSeconds is the wall time from copy pod creation to the result (orchestrator clock; includes scheduling + image start).
+	PodSeconds float64 `json:"pod_seconds,omitempty"`
+	Error      string  `json:"error,omitempty"`
+}
+
+// CacheSourceClaim is the live view of a claim the caching operator reads.
+type CacheSourceClaim struct {
+	Namespace    string   `json:"namespace"`
+	Name         string   `json:"name"`
+	Phase        string   `json:"phase"`
+	StorageClass string   `json:"storage_class,omitempty"`
+	Size         string   `json:"size,omitempty"` // spec.resources.requests.storage
+	AccessModes  []string `json:"access_modes,omitempty"`
+}
+
+// CacheCopySpec is one copy-pod run.
+type CacheCopySpec struct {
+	Namespace  string
+	SourcePVC  string
+	CachePVC   string
+	SourcePath string // path inside the source claim ("/" = whole claim)
+	PodName    string
+	Node       string // optional: required node affinity (the workload's node)
+	JobID      string
+	TraceID    string
+	Timeout    time.Duration
+}
+
+// CacheStats contains cache statistics. v2.13 item 7: only what the copy measured is kept. Hit/miss counts, read/write
+// throughput, IOPS and latency of cache use are NOT measured (the cache claim is not mounted into the workload and
+// there is no data-plane telemetry), so they are not reported as numbers; HitStats says so.
 type CacheStats struct {
-	// Hit/Miss statistics
-	TotalRequests   int64   `json:"total_requests"`
-	CacheHits       int64   `json:"cache_hits"`
-	CacheMisses     int64   `json:"cache_misses"`
-	HitRatio        float64 `json:"hit_ratio"` // cache_hits / total_requests
+	// Data statistics (bytes measured by the copy pod)
+	CachedDataBytes  int64 `json:"cached_data_bytes"`  // verified bytes held in the cache claim
+	EvictedDataBytes int64 `json:"evicted_data_bytes"` // verified bytes of cache claims this job deleted
+	LoadedDataBytes  int64 `json:"loaded_data_bytes"`  // bytes copied into the cache claim
 
-	// Data statistics
-	CachedDataBytes   int64 `json:"cached_data_bytes"`   // Current cached data size
-	EvictedDataBytes  int64 `json:"evicted_data_bytes"`  // Total evicted data
-	LoadedDataBytes   int64 `json:"loaded_data_bytes"`   // Total loaded data
+	// HitStats is "not measured: ..." (no hit/request telemetry exists).
+	HitStats string `json:"hit_stats"`
 
-	// I/O statistics
-	ReadThroughputMBps  int64 `json:"read_throughput_mbps"`  // Current read throughput
-	WriteThroughputMBps int64 `json:"write_throughput_mbps"` // Current write throughput
-	IOPS                int64 `json:"iops"`                  // Current IOPS
-
-	// Latency statistics (microseconds)
-	AvgReadLatencyUs  int64 `json:"avg_read_latency_us"`
-	AvgWriteLatencyUs int64 `json:"avg_write_latency_us"`
-
-	// Time statistics
-	LastAccessTime    *time.Time `json:"last_access_time,omitempty"`
-	LastEvictionTime  *time.Time `json:"last_eviction_time,omitempty"`
+	LastEvictionTime *time.Time `json:"last_eviction_time,omitempty"`
 }
 
-// CachingMetrics contains overall caching system metrics
+// CachingMetrics contains overall caching system metrics.
+// v2.13 item 7: no hit ratio, throughput, IOPS or "estimated savings" — none of these are measured (the former
+// EstimatedIOSavedBytes = hits*1MB and EstimatedTimeSavedMs = hits*10 were invented from a counter that was never incremented).
 type CachingMetrics struct {
-	TotalCaches       int64   `json:"total_caches"`
-	ActiveCaches      int64   `json:"active_caches"`
-	TotalCachedBytes  int64   `json:"total_cached_bytes"`
+	TotalCaches      int64 `json:"total_caches"`
+	ActiveCaches     int64 `json:"active_caches"`
+	TotalCachedBytes int64 `json:"total_cached_bytes"` // sum of verified copied bytes of active caches
 
-	// Aggregated hit ratio across all caches
-	GlobalHitRatio    float64 `json:"global_hit_ratio"`
+	// VerifiedCopies counts caches whose copy was verified (cache manifest == source manifest).
+	VerifiedCopies int64 `json:"verified_copies"`
 
 	// Tier distribution
-	NVMeCacheCount    int64   `json:"nvme_cache_count"`
-	SSDCacheCount     int64   `json:"ssd_cache_count"`
-	HDDCacheCount     int64   `json:"hdd_cache_count"`
+	NVMeCacheCount int64 `json:"nvme_cache_count"`
+	SSDCacheCount  int64 `json:"ssd_cache_count"`
+	HDDCacheCount  int64 `json:"hdd_cache_count"`
 
-	// Performance metrics
-	TotalReadThroughputMBps  int64 `json:"total_read_throughput_mbps"`
-	TotalWriteThroughputMBps int64 `json:"total_write_throughput_mbps"`
-	TotalIOPS                int64 `json:"total_iops"`
-
-	// Savings estimation
-	EstimatedIOSavedBytes int64 `json:"estimated_io_saved_bytes"`
-	EstimatedTimeSavedMs  int64 `json:"estimated_time_saved_ms"`
+	// HitStats is "not measured: ..." (no cache hit/request telemetry exists).
+	HitStats string `json:"hit_stats"`
 }
 
 // TierMigrationRequest represents a request to migrate data between tiers

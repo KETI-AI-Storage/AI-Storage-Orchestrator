@@ -1,0 +1,17 @@
+{
+  "scenario_id": "storage-congestion",
+  "schema_version": "scenario.metric.v1",
+  "observations": [
+    {
+      "pod": "keti-workload/prep-4417-decode-2",
+      "read_iops": 18000,
+      "write_iops": 420,
+      "read_throughput_bps": 218103808,
+      "write_throughput_bps": 1048576,
+      "queue_depth": 32,
+      "cache_hit_ratio": 0.4,
+      "storage_wait_ratio": 0.35,
+      "fsync_latency_ms": 18
+    }
+  ]
+}

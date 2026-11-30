@@ -72,8 +72,23 @@ type AutoscalingDetails struct {
 	ScaleUpCount   int64      `json:"scale_up_count"`
 	ScaleDownCount int64      `json:"scale_down_count"`
 
-	// HPA name (if using Kubernetes HPA)
+	// HPA name — 이 오케스트레이터는 HPA 객체를 만들지 않으므로(자체 루프로 replicas 조정) 비워 둔다.
 	HPAName string `json:"hpa_name,omitempty"`
+
+	// v2.13 item 7: 마지막 replicas 변경의 효과 판정. 변경이 없으면 effect_state=none_recorded 이고
+	// effect 는 없다(판정하지 않음). 판정 대기 중이면 pending.
+	EffectState string            `json:"effect_state"`
+	Effect      *OperatorEffectV1 `json:"effect,omitempty"`
+
+	// v2.13 bundle 1: 롤백(replicas_before 복원) 뒤 같은 방향 재조치 보류. 롤백이 없으면(스위치 꺼짐 포함) 없다.
+	RollbackHold *ScalingRollbackHold `json:"rollback_hold,omitempty"`
+}
+
+// ScalingRollbackHold 는 롤백된 조치와 같은 방향(scale_up | scale_down)의 스케일을 Until 까지 보류한다는 기록이다.
+type ScalingRollbackHold struct {
+	Direction string    `json:"direction"`
+	Until     time.Time `json:"until"`
+	Reason    string    `json:"reason"`
 }
 
 // AutoscalingMetrics represents metrics for autoscaling operations

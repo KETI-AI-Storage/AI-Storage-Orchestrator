@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strings"
 
@@ -26,33 +27,88 @@ type Config struct {
 	Provisioning ProvisioningConfig `json:"provisioning"`
 }
 
-// ProvisioningConfig 는 정책 tier(L1/L2/L3/S3) → 실제 K8s StorageClass 이름 매핑을 담는다.
+// ProvisioningConfig 는 정규 tier(NVME/HDD, v2.10 2티어 계약) → 실제 K8s StorageClass 이름 매핑을 담는다.
 //
 // WHY: 기존엔 tier→SC 매핑이 Go 소스에 하드코딩(storage-l1..s3)돼 있어 SC 명명이 바뀌면
 //
 //	재빌드가 필요했다. 이 매핑을 ConfigMap 으로 빼면 ConfigMap 만 수정하고 재시작하면 된다.
 type ProvisioningConfig struct {
-	// DefaultStorageClass 는 알 수 없는 tier 가 들어왔을 때의 보정용 SC 다.
+	// DefaultStorageClass 는 tier 를 정하지 못했을 때 쓰는 설정 기본 SC 다(조용한 HDD 하강 아님).
 	DefaultStorageClass string `json:"default_storage_class"`
-	// TierStorageClasses 는 정규화된 tier(L1/L2/L3/S3) → SC 이름 매핑이다.
+	// TierStorageClasses 는 정규 tier(NVME/HDD) → SC 이름 매핑이다.
 	TierStorageClasses map[string]string `json:"tier_storage_classes"`
+}
+
+// 정규 티어 값(v2.10 2티어 계약: selected-tier·required_tier·SC parameters.tier 공통).
+const (
+	TierNVME = "NVME"
+	TierHDD  = "HDD"
+)
+
+// legacyTierNames 는 2티어 계약의 레거시 정규화 목록이다(소문자 키, 대소문자 무시 비교).
+var legacyTierNames = map[string]string{
+	"nvme": TierNVME, "l1": TierNVME, "l2": TierNVME, "storage-l1": TierNVME, "storage-l2": TierNVME,
+	"burst": TierNVME, "cache": TierNVME, "performance": TierNVME,
+	"storage-burst": TierNVME, "storage-cache": TierNVME, "storage-performance": TierNVME,
+	"storage-nvme": TierNVME, "ssd": TierNVME, "fast": TierNVME, "ultra-fast": TierNVME,
+	"hdd": TierHDD, "l3": TierHDD, "s3": TierHDD, "storage-l3": TierHDD, "storage-s3": TierHDD,
+	"capacity": TierHDD, "archive": TierHDD, "storage-capacity": TierHDD, "storage-archive": TierHDD,
+	"storage-hdd": TierHDD, "cold": TierHDD,
+}
+
+// NormalizeTier 는 tier 표기(NVME/HDD, 레거시 L1~S3·storage-l*·별칭)를 정규 값 NVME/HDD 로 바꾼다.
+// 목록에 없는 값은 ""(판정 불가)이며 HDD 로 떨어뜨리지 않는다.
+func NormalizeTier(raw string) string {
+	return legacyTierNames[strings.ToLower(strings.TrimSpace(raw))]
 }
 
 // DefaultProvisioningConfig 는 ConfigMap 부재(optional:true) 시 사용할 빌트인 기본값이다.
 //
-// WHY: 데모 클러스터 SC 4종(storage-l1/l2/l3/s3)에 맞춘 안전 기본값. 이 덕분에 ConfigMap 이
-//
-//	없어도 기존 동작과 동일하다. default 는 항상 존재하는 storage-l2(nvme-hot, default SC)로 둔다.
+// WHY: 2티어 계약의 SC 2종(storage-nvme/storage-hdd)에 맞춘 기본값. default 는 storage-nvme.
 func DefaultProvisioningConfig() ProvisioningConfig {
 	return ProvisioningConfig{
-		DefaultStorageClass: "storage-l2",
+		DefaultStorageClass: "storage-nvme",
 		TierStorageClasses: map[string]string{
-			"L1": "storage-l1",
-			"L2": "storage-l2",
-			"L3": "storage-l3",
-			"S3": "storage-s3",
+			TierNVME: "storage-nvme",
+			TierHDD:  "storage-hdd",
 		},
 	}
+}
+
+// MergeTierStorageClasses 는 설정의 tier→SC 항목을 dst 에 덮어쓴다. 키는 정규 값(NVME/HDD,
+// 대소문자 무시)만 받는다. 레거시 4티어 키(L1~S3)·모르는 키는 사유를 남기고 건너뛴다.
+// WHY: 레거시 키를 NVME/HDD 로 접으면 L1/L2 처럼 같은 티어로 충돌하고, 새 PVC 가 레거시 SC 를
+//
+//	다시 쓰게 된다(2티어 계약 2단계: 새 PVC 는 새 이름).
+func MergeTierStorageClasses(dst, src map[string]string) {
+	for tier, sc := range src {
+		key := strings.ToUpper(strings.TrimSpace(tier))
+		if key == "" || strings.TrimSpace(sc) == "" {
+			continue
+		}
+		if key != TierNVME && key != TierHDD {
+			log.Printf("[config] provisioning.tier_storage_classes: %q는 정규 tier(NVME/HDD)가 아니어서 무시(sc=%q)", tier, sc)
+			continue
+		}
+		dst[key] = sc
+	}
+}
+
+// CanonicalDefaultStorageClass 는 default SC 가 레거시 티어 이름(storage-l2 등)이면 같은 티어의 2티어 SC 로 바꾼다.
+// WHY: v2.9 ConfigMap 이 남은 채 업그레이드하면 새 PVC 가 레거시 SC 로 가고(계약 2단계 위반), 레거시 SC 정리도 막힌다.
+//
+//	티어로 정규화되지 않는 기관 고유 SC 이름은 운영자 선택이므로 그대로 둔다.
+func CanonicalDefaultStorageClass(dsc string, tierMap map[string]string) string {
+	dsc = strings.TrimSpace(dsc)
+	tier := NormalizeTier(dsc)
+	if tier == "" {
+		return dsc
+	}
+	if canon := tierMap[tier]; canon != "" && canon != dsc {
+		log.Printf("[config] provisioning.default_storage_class %q는 레거시 이름 — 2티어 %s의 %q로 사용", dsc, tier, canon)
+		return canon
+	}
+	return dsc
 }
 
 // ResolvePath 는 환경변수(ORCHESTRATOR_CONFIG) 우선, 없으면 기본 마운트 경로를 반환한다.
@@ -88,13 +144,8 @@ func Load(path string) (*Config, error) {
 	if strings.TrimSpace(fileCfg.Provisioning.DefaultStorageClass) != "" {
 		cfg.Provisioning.DefaultStorageClass = fileCfg.Provisioning.DefaultStorageClass
 	}
-	for tier, sc := range fileCfg.Provisioning.TierStorageClasses {
-		if strings.TrimSpace(tier) == "" || strings.TrimSpace(sc) == "" {
-			continue
-		}
-		// tier 키는 항상 대문자(L1/L2/L3/S3)로 정규화해 normalizeTier 결과와 매칭되게 한다.
-		cfg.Provisioning.TierStorageClasses[strings.ToUpper(strings.TrimSpace(tier))] = sc
-	}
+	MergeTierStorageClasses(cfg.Provisioning.TierStorageClasses, fileCfg.Provisioning.TierStorageClasses)
+	cfg.Provisioning.DefaultStorageClass = CanonicalDefaultStorageClass(cfg.Provisioning.DefaultStorageClass, cfg.Provisioning.TierStorageClasses)
 	return cfg, nil
 }
 

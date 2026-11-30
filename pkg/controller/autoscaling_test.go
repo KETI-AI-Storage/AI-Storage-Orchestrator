@@ -298,7 +298,7 @@ func TestCalculateDesiredReplicas(t *testing.T) {
 			},
 			cpuUtil:          90,
 			currentReplicas:  2,
-			expectedReplicas: 2, // (2 * 90 / 70) = 2.57 -> 2 (rounded down in calculation)
+			expectedReplicas: 3, // ceil(2 * 90 / 70) = ceil(2.57) = 3 (HPA rule, v2.13)
 		},
 		{
 			name: "scale down based on CPU",
@@ -314,7 +314,7 @@ func TestCalculateDesiredReplicas(t *testing.T) {
 			},
 			cpuUtil:          30,
 			currentReplicas:  5,
-			expectedReplicas: 2, // (5 * 30 / 70) = 2.14 -> 2
+			expectedReplicas: 3, // ceil(5 * 30 / 70) = ceil(2.14) = 3 (HPA rule, v2.13)
 		},
 		{
 			name: "respect min replicas",
@@ -362,11 +362,11 @@ func TestCalculateDesiredReplicas(t *testing.T) {
 					CurrentReplicas: 2,
 				},
 			},
-			cpuUtil:          50, // Would suggest 1 replica
-			memUtil:          90, // Would suggest 2 replicas
-			gpuUtil:          85, // Would suggest 2 replicas
+			cpuUtil:          50, // ceil(2*50/70=1.43) = 2
+			memUtil:          90, // ratio 1.125 > 1.1 → ceil(2.25) = 3
+			gpuUtil:          85, // ratio 1.133 → ceil(2.27) = 3
 			currentReplicas:  2,
-			expectedReplicas: 2, // Max of all recommendations
+			expectedReplicas: 3, // Max of all recommendations (HPA rule, v2.13)
 		},
 	}
 

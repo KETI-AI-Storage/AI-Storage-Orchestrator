@@ -1,0 +1,11 @@
+{
+  "scenario_id": "missing-metric",
+  "schema_version": "scenario.metric.v1",
+  "observations": [
+    {
+      "pod": "keti-workload/prep-4417-decode-2",
+      "read_iops": 1200,
+      "queue_depth": 6
+    }
+  ]
+}

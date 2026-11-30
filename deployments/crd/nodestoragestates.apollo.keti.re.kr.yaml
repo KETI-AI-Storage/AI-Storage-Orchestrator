@@ -1,0 +1,171 @@
+# =============================================================================
+# NodeStorageState (apollo.keti.re.kr/v1alpha1, cluster-scoped) — v2.13 bundle 3 item 8
+#
+# 노드 로컬 스토리지 상태 조회 API → CR → 스케줄러 캐시 경로. 노드당 객체 하나(이름 = 노드 이름).
+#   - 쓰는 쪽: orchestrator(NODE_STORAGE_STATE_ENABLED=true 일 때만, 기본 끔). 스토리지 백엔드 어댑터
+#     (STORAGE_BACKEND_ADAPTER, 기본 none)의 QueryNodeStorage 결과를 server-side apply 로 status 에 쓴다.
+#   - 읽는 쪽: ai-storage-scheduler(SCHEDULER_NODE_STORAGE_STATE_ENABLED=true 일 때만, 기본 끔). informer 캐시.
+#     quality=measured 이고 observedAt 이 NODE_STORAGE_STATE_MAX_AGE(기본 3m) 안인 값만 점수에 쓴다.
+#   - 현재 실제 백엔드에 연결된 어댑터는 없다(Gluesys/MantaFS API 미수령). stub 은 source=stub, quality=missing.
+#   - KETI 가정 API 모의 서버 어댑터(개발·nightly 전용, 실증 키트에 없음)는 provider=mock, source=mock, quality=mock 을
+#     쓴다. 실측이 아니다. 스케줄러는 개발 전용 스위치(기본 끔)가 켜졌을 때만 mock 값을 쓰고, 기본은 무시한다.
+#
+# 정본 사본: ai-storage-orchestrator/deployments/crd/, ai-storage-scheduler/config/crd/, 키트 manifests/crds/ 는
+# 바이트 동일해야 한다(두 저장소 테스트가 Go 타입 필드 이름과 이 스키마를 비교하고 같은 sha256 을 확인).
+# 필드 값의 단위·의미·임계값은 Gluesys 데이터 수령 전 가정이다(STORAGE-BACKEND-ADAPTERS.md "Node-local storage state").
+# =============================================================================
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: nodestoragestates.apollo.keti.re.kr
+spec:
+  group: apollo.keti.re.kr
+  names:
+    kind: NodeStorageState
+    listKind: NodeStorageStateList
+    plural: nodestoragestates
+    singular: nodestoragestate
+    shortNames:
+    - nss
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - jsonPath: .spec.nodeName
+      name: Node
+      type: string
+    - jsonPath: .status.provider
+      name: Provider
+      type: string
+    - jsonPath: .status.source
+      name: Source
+      type: string
+    - jsonPath: .status.observedAt
+      name: Observed
+      type: date
+    - jsonPath: .status.reason
+      name: Reason
+      type: string
+      priority: 1
+    schema:
+      openAPIV3Schema:
+        description: 노드 로컬 스토리지 상태(스토리지 백엔드 어댑터의 노드 조회 결과). 값마다 quality(measured|estimated|missing|mock)를 함께 둔다.
+        type: object
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            required:
+            - nodeName
+            properties:
+              nodeName:
+                description: Kubernetes 노드 이름(객체 이름과 같다).
+                type: string
+          status:
+            type: object
+            properties:
+              provider:
+                description: 응답한 스토리지 백엔드 어댑터(mock = KETI 가정 API 모의 서버 어댑터, 개발 전용).
+                type: string
+                enum: [none, stub, mantafs, flexa, mock, lustre, gluesys-api, push]
+              source:
+                description: 데이터 출처. backend(연결된 실제 백엔드)만 실측이다. stub = 고정 데이터, none = 답한 백엔드 없음, mock = KETI 가정 API 모의 서버(개발 전용, 실측 아님).
+                type: string
+                enum: [none, stub, backend, mock]
+              observedAt:
+                description: 백엔드가 값을 관측한 시각(실측). 실측이 아니면 어댑터에 물어본 시각.
+                type: string
+                format: date-time
+              reason:
+                description: 값이 없거나 실측이 아닌 이유(예 "Gluesys API 미수령").
+                type: string
+              storage_node_id:
+                description: 백엔드 쪽 스토리지 노드 식별자.
+                type: string
+              rack_id:
+                description: 랙 식별자.
+                type: string
+              quality:
+                description: 노드 수준 필드의 품질.
+                type: object
+                properties:
+                  storage_node_id:
+                    type: string
+                    enum: [measured, estimated, missing, mock]
+                  rack_id:
+                    type: string
+                    enum: [measured, estimated, missing, mock]
+              tiers:
+                description: 노드에서 쓸 수 있는 스토리지 티어별 상태.
+                type: array
+                items:
+                  type: object
+                  required:
+                  - tier
+                  properties:
+                    tier:
+                      description: 티어 이름(NVME/HDD 또는 백엔드 표기 — 스케줄러가 2티어 계약으로 정규화).
+                      type: string
+                    capacity_bytes:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    free_bytes:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    max_iops:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    max_throughput_bps:
+                      description: 최대 처리량(bytes/s).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    cache_hit_ratio:
+                      description: 캐시 적중률(0~1).
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                    queue_depth:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    latency_ms:
+                      type: number
+                      minimum: 0
+                    quality:
+                      description: 티어 필드별 품질.
+                      type: object
+                      properties:
+                        capacity_bytes:
+                          type: string
+                          enum: [measured, estimated, missing, mock]
+                        free_bytes:
+                          type: string
+                          enum: [measured, estimated, missing, mock]
+                        max_iops:
+                          type: string
+                          enum: [measured, estimated, missing, mock]
+                        max_throughput_bps:
+                          type: string
+                          enum: [measured, estimated, missing, mock]
+                        cache_hit_ratio:
+                          type: string
+                          enum: [measured, estimated, missing, mock]
+                        queue_depth:
+                          type: string
+                          enum: [measured, estimated, missing, mock]
+                        latency_ms:
+                          type: string
+                          enum: [measured, estimated, missing, mock]

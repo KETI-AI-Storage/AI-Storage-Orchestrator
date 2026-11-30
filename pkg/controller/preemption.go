@@ -22,6 +22,34 @@ type PreemptionController struct {
 	jobs      map[string]*PreemptionJob
 	jobsMux   sync.RWMutex
 	metrics   *types.PreemptionMetrics
+	// v2.13 item 7: 효과 판정기(nil 이면 판정·실측 해제량 불가 — UNKNOWN/unavailable + 사유로 기록).
+	effectJudge PreemptionEffectJudge
+	// v2.13 bundle 1: 회수 전 체크포인트 저장 시간(PREEMPTION_CHECKPOINT_GRACE_ENABLED, 기본 꺼짐).
+	checkpointGrace PreemptionCheckpointGrace
+}
+
+// PreemptionEffectInput 은 선점 효과 판정 입력이다(Evicted = 퇴거 성공 파드만).
+type PreemptionEffectInput struct {
+	BeneficiaryNamespace, BeneficiaryName string
+	NodeName                              string
+	Evicted                               []types.PreemptedPodInfo
+	Before                                types.OperatorEffectSample
+	ActedAt                               time.Time
+}
+
+// PreemptionEffectJudge 는 선점 효과를 실측으로 판정한다(operatorfacade.PreemptionEffect).
+type PreemptionEffectJudge interface {
+	// CaptureBeneficiary 는 퇴거 직전 수혜 파드 스케줄 여부(0/1)와 trace id(없으면 "-")다.
+	CaptureBeneficiary(ctx context.Context, namespace, name string) (types.OperatorEffectSample, string)
+	// JudgePreemption 은 퇴거 뒤 판정 구간을 기다려 효과와 대상 노드 실측 해제량을 돌려준다(블로킹).
+	JudgePreemption(ctx context.Context, in PreemptionEffectInput) (types.OperatorEffectV1, types.MeasuredFreedRequests)
+}
+
+// SetPreemptionEffectJudge 는 효과 판정기를 연결한다.
+func (pc *PreemptionController) SetPreemptionEffectJudge(j PreemptionEffectJudge) {
+	pc.jobsMux.Lock()
+	pc.effectJudge = j
+	pc.jobsMux.Unlock()
 }
 
 // PreemptionJob represents an active preemption job
@@ -77,7 +105,8 @@ func (pc *PreemptionController) StartPreemption(req *types.PreemptionRequest) (*
 			TargetResourceAmount: req.TargetAmount,
 			PreemptionCandidates: make([]types.PreemptionCandidate, 0),
 			PreemptedPods:        make([]types.PreemptedPodInfo, 0),
-			ResourceFreed:        types.ResourceAmount{},
+			RequestsReleased:     types.ResourceAmount{},
+			EffectState:          types.EffectStateNoneRecorded,
 		},
 		CreatedAt: time.Now(),
 		ctx:       ctx,
@@ -89,19 +118,21 @@ func (pc *PreemptionController) StartPreemption(req *types.PreemptionRequest) (*
 	pc.jobs[jobID] = job
 	pc.metrics.TotalPreemptionJobs++
 	pc.metrics.ActivePreemptionJobs++
+	// 응답은 goroutine 시작 전에 복사한다(runPreemption 이 job 을 바꾼다).
+	status, details := job.Status, clonePreemptionDetails(job.Details)
 	pc.jobsMux.Unlock()
-
-	// Start preemption goroutine
-	go pc.runPreemption(job)
 
 	log.Printf("Preemption job %s started: node=%s, resource=%s, target=%s, strategy=%s",
 		jobID, req.NodeName, req.ResourceType, req.TargetAmount, req.Strategy)
 
+	// Start preemption goroutine
+	go pc.runPreemption(job)
+
 	return &types.PreemptionResponse{
 		PreemptionID: jobID,
-		Status:       job.Status,
+		Status:       status,
 		Message:      "Preemption job started",
-		Details:      job.Details,
+		Details:      details,
 	}, nil
 }
 
@@ -129,6 +160,9 @@ func (pc *PreemptionController) validateRequest(req *types.PreemptionRequest) er
 
 	if req.TargetAmount == "" {
 		return fmt.Errorf("target_amount is required")
+	}
+	if (req.BeneficiaryPod == "") != (req.BeneficiaryNamespace == "") {
+		return fmt.Errorf("beneficiary_pod and beneficiary_namespace must be set together")
 	}
 
 	// Validate strategy if provided
@@ -185,6 +219,16 @@ func (pc *PreemptionController) runPreemption(job *PreemptionJob) {
 	// Phase 1: Analyze node state
 	pc.updateJobStatus(job, types.PreemptionStatusAnalyzing)
 
+	// v2.13 item 7: 수혜 파드가 있으면 그 priority 보다 낮은 파드만 후보가 되게 MinPriority 를 제한하고,
+	// 퇴거 직전 수혜 파드 상태(Pending 인지)를 실측한다. 이미 스케줄돼 있으면 아무것도 퇴거하지 않는다.
+	before, trace := types.OperatorEffectSample{UnavailableReason: "no beneficiary pod in the request"}, "-"
+	if job.Request.BeneficiaryPod != "" {
+		var stop bool
+		if before, trace, stop = pc.resolveBeneficiary(job); stop {
+			return
+		}
+	}
+
 	nodeState, err := pc.analyzeNodeState(job)
 	if err != nil {
 		pc.failJob(job, fmt.Sprintf("failed to analyze node state: %v", err))
@@ -212,12 +256,8 @@ func (pc *PreemptionController) runPreemption(job *PreemptionJob) {
 
 	if len(selectedPods) == 0 {
 		log.Printf("Preemption job %s: No suitable candidates found for preemption", job.ID)
-		pc.jobsMux.Lock()
-		job.Status = types.PreemptionStatusCompleted
-		job.Details.PodsToPreempt = 0
-		completedAt := time.Now()
-		job.Details.CompletedAt = &completedAt
-		pc.jobsMux.Unlock()
+		pc.completeWithoutEviction(job, trace, fmt.Sprintf("no running pod on %s with priority < %d outside protected namespaces%s; nothing evicted",
+			job.Request.NodeName, job.Request.MinPriority, nsScope(job.Request.Namespace)))
 		return
 	}
 
@@ -233,18 +273,153 @@ func (pc *PreemptionController) runPreemption(job *PreemptionJob) {
 		return
 	}
 
-	// Phase 5: Complete job
+	// Phase 5: Complete job — 목표 달성은 실측 해제량으로 효과 판정 때 정한다.
 	pc.jobsMux.Lock()
 	job.Status = types.PreemptionStatusCompleted
 	completedAt := time.Now()
 	job.Details.CompletedAt = &completedAt
-
-	// Check if target was achieved
-	job.Details.TargetAchieved = pc.checkTargetAchieved(job)
+	job.Details.TargetAchieved = false
+	job.Details.TargetBasis = "pending: measured freed requests are read when the effect is judged"
+	evicted := make([]types.PreemptedPodInfo, 0, len(job.Details.PreemptedPods))
+	for _, p := range job.Details.PreemptedPods {
+		if p.Status == "success" {
+			evicted = append(evicted, p)
+		}
+	}
+	job.Details.EffectState = types.EffectStatePending
+	judge := pc.effectJudge
 	pc.jobsMux.Unlock()
 
-	log.Printf("Preemption job %s completed: %d pods preempted, target_achieved=%v",
-		job.ID, job.Details.SuccessfulPreemptions, job.Details.TargetAchieved)
+	log.Printf("Preemption job %s completed: %d pods preempted; effect judgement pending", job.ID, job.Details.SuccessfulPreemptions)
+	pc.judgePreemptionEffect(job, judge, PreemptionEffectInput{BeneficiaryNamespace: job.Request.BeneficiaryNamespace,
+		BeneficiaryName: job.Request.BeneficiaryPod, NodeName: job.Request.NodeName, Evicted: evicted, Before: before,
+		ActedAt: firstEvictionTime(evicted, completedAt)}, trace)
+}
+
+func nsScope(ns string) string {
+	if ns == "" {
+		return ""
+	}
+	return " in namespace " + ns
+}
+
+func firstEvictionTime(evicted []types.PreemptedPodInfo, fallback time.Time) time.Time {
+	t := fallback
+	for _, e := range evicted {
+		if e.PreemptedAt.Before(t) {
+			t = e.PreemptedAt
+		}
+	}
+	return t
+}
+
+// resolveBeneficiary 는 수혜 파드 priority 로 MinPriority 를 제한하고 퇴거 직전 상태를 잰다. stop=true 면 작업이 끝났다.
+func (pc *PreemptionController) resolveBeneficiary(job *PreemptionJob) (types.OperatorEffectSample, string, bool) {
+	ns, name := job.Request.BeneficiaryNamespace, job.Request.BeneficiaryPod
+	info, err := pc.k8sClient.GetPodResourceInfo(context.Background(), ns, name)
+	if err != nil || info == nil {
+		pc.failJob(job, fmt.Sprintf("beneficiary pod %s/%s cannot be read (no eviction): %v", ns, name, err))
+		return types.OperatorEffectSample{}, "-", true
+	}
+	prio := info.PriorityValue
+	pc.jobsMux.Lock()
+	if job.Request.MinPriority == 0 || job.Request.MinPriority > prio {
+		job.Request.MinPriority = prio
+	}
+	job.Details.Beneficiary = ns + "/" + name
+	job.Details.BeneficiaryPriority = &prio
+	judge := pc.effectJudge
+	pc.jobsMux.Unlock()
+	before, trace := types.OperatorEffectSample{UnavailableReason: "preemption effect judge (pod reader) is not configured"}, "-"
+	if judge != nil {
+		ctx, cancel := context.WithTimeout(job.ctx, 30*time.Second)
+		before, trace = judge.CaptureBeneficiary(ctx, ns, name)
+		cancel()
+	}
+	if before.OK() && *before.Value >= 1 {
+		pc.completeWithoutEviction(job, trace, fmt.Sprintf("beneficiary %s/%s is already scheduled; nothing evicted", ns, name))
+		return before, trace, true
+	}
+	return before, trace, false
+}
+
+// completeWithoutEviction 은 퇴거 없이 끝난 작업을 기록한다(effect_state=none_recorded, [P6] 줄은 UNKNOWN + 사유).
+func (pc *PreemptionController) completeWithoutEviction(job *PreemptionJob, trace, reason string) {
+	pc.jobsMux.Lock()
+	job.Status = types.PreemptionStatusCompleted
+	job.Details.PodsToPreempt = 0
+	completedAt := time.Now()
+	job.Details.CompletedAt = &completedAt
+	job.Details.EffectState = types.EffectStateNoneRecorded
+	job.Details.TargetAchieved = false
+	job.Details.TargetBasis = "unavailable: nothing evicted"
+	job.Details.MeasuredFreed = types.MeasuredFreedRequests{Availability: "unavailable", Reason: "nothing evicted"}
+	pc.jobsMux.Unlock()
+	eff := types.OperatorEffectV1{Operator: "preemption", Effect: types.EffectUnknown, Basis: "beneficiary_scheduled",
+		Verification: types.VerificationUnverified, Reason: reason + "; effect not judged"}
+	log.Printf("trace_id=%s [P6] %s", orDash(trace), eff.P6Line("no_eviction", pc.p6Extra(job, nil)))
+}
+
+func (pc *PreemptionController) p6Extra(job *PreemptionJob, freed *types.MeasuredFreedRequests) string {
+	pc.jobsMux.RLock()
+	defer pc.jobsMux.RUnlock()
+	var ev []string
+	for _, p := range job.Details.PreemptedPods {
+		if p.Status == "success" {
+			ev = append(ev, p.PodNamespace+"/"+p.PodName)
+		}
+	}
+	evs := strings.Join(ev, ",")
+	if evs == "" {
+		evs = "-"
+	}
+	ben := job.Details.Beneficiary
+	if ben == "" {
+		ben = "-"
+	}
+	extra := fmt.Sprintf("beneficiary=%s node=%s evicted=%s evicted_count=%d", ben, job.Request.NodeName, evs, len(ev))
+	if g := job.Details.CheckpointGraceSeconds; g != nil {
+		extra += fmt.Sprintf(" checkpoint_grace_s=%d", *g)
+	}
+	if r := resumeText(job.Details.PreemptedPods); r != "" {
+		extra += " resume=" + r
+	}
+	if freed != nil {
+		if freed.Availability == "available" {
+			extra += fmt.Sprintf(" freed_cpu_m=%d freed_memory_bytes=%d freed_gpu=%d", freed.CPUMilli, freed.MemoryBytes, freed.GPU)
+		} else {
+			extra += " freed=unavailable"
+		}
+		extra += fmt.Sprintf(" target_achieved=%v", job.Details.TargetAchieved)
+	}
+	return extra + " preemption=" + job.ID
+}
+
+// judgePreemptionEffect 는 퇴거 뒤 효과를 판정해 GET 상태에 노출하고 [P6] preemption 줄을 남긴다.
+func (pc *PreemptionController) judgePreemptionEffect(job *PreemptionJob, judge PreemptionEffectJudge, in PreemptionEffectInput, trace string) {
+	var eff types.OperatorEffectV1
+	var freed types.MeasuredFreedRequests
+	if judge == nil {
+		now := time.Now()
+		b := in.Before
+		eff = types.OperatorEffectV1{Operator: "preemption", Effect: types.EffectUnknown, Basis: "beneficiary_scheduled", Before: &b,
+			Verification: types.VerificationUnverified, Reason: "preemption effect judge (pod reader) is not configured", ActedAt: &in.ActedAt, JudgedAt: &now}
+		freed = types.MeasuredFreedRequests{Availability: "unavailable", Reason: "preemption effect judge (pod reader) is not configured"}
+	} else {
+		eff, freed = judge.JudgePreemption(job.ctx, in)
+	}
+	if eff.TraceID == "" || eff.TraceID == "-" {
+		eff.TraceID = orDash(trace)
+	}
+	pc.jobsMux.Lock()
+	job.Details.MeasuredFreed = freed
+	job.Details.TargetAchieved, job.Details.TargetBasis = pc.checkTargetAchieved(job.Request, freed)
+	job.Details.Effect = &eff
+	job.Details.EffectState = types.EffectStateJudged
+	now := time.Now()
+	job.Details.UpdatedAt = &now
+	pc.jobsMux.Unlock()
+	log.Printf("trace_id=%s [P6] %s", eff.TraceID, eff.P6Line("evicted", pc.p6Extra(job, &freed)))
 }
 
 // analyzeNodeState analyzes the current resource state of the node
@@ -355,18 +530,46 @@ func (pc *PreemptionController) findPreemptionCandidates(job *PreemptionJob, nod
 			PreemptionScore:  score,
 			PreemptionReason: pc.generatePreemptionReason(job.Request.Strategy, podInfo, job.Request.MinPriority),
 			Selected:         false,
+			UID:              podInfo.UID,
+			OwnerKind:        podInfo.OwnerKind,
+			OwnerUID:         podInfo.OwnerUID,
+			OwnerName:        podInfo.OwnerName,
 		}
 
 		candidates = append(candidates, candidate)
 	}
 
-	// Sort candidates by preemption score (lower score = preempt first)
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].PreemptionScore < candidates[j].PreemptionScore
-	})
-
+	sortPreemptionCandidates(job.Request, candidates)
 	return candidates, nil
 }
+
+// sortPreemptionCandidates 는 preemption score 오름차순(먼저 퇴거)으로 정렬한다. 같은 점수면 요청 자원(resource_type)이
+// 큰 파드가 먼저(퇴거 파드 수 최소화), 그다음 namespace/name 순(결정적 — 정책 엔진이 같은 순서로 노드를 고른다).
+func sortPreemptionCandidates(req *types.PreemptionRequest, c []types.PreemptionCandidate) {
+	size := func(x types.PreemptionCandidate) int64 {
+		switch req.ResourceType {
+		case "cpu":
+			return parseCPUQuantity(x.ResourceRequests.CPU)
+		case "memory":
+			return parseMemoryQuantity(x.ResourceRequests.Memory)
+		case "gpu":
+			return int64(x.ResourceRequests.GPU)
+		}
+		return 0
+	}
+	sort.SliceStable(c, func(i, j int) bool {
+		if c[i].PreemptionScore != c[j].PreemptionScore {
+			return c[i].PreemptionScore < c[j].PreemptionScore
+		}
+		if si, sj := size(c[i]), size(c[j]); si != sj {
+			return si > sj
+		}
+		return c[i].PodNamespace+"/"+c[i].PodName < c[j].PodNamespace+"/"+c[j].PodName
+	})
+}
+
+func parseCPUQuantity(s string) int64    { return (&PreemptionController{}).parseCPU(s) }
+func parseMemoryQuantity(s string) int64 { return (&PreemptionController{}).parseMemory(s) }
 
 // generatePreemptionReason generates a human-readable reason for preemption based on strategy
 func (pc *PreemptionController) generatePreemptionReason(strategy string, podInfo *types.PodResourceInfo, minPriority int32) string {
@@ -421,7 +624,7 @@ func (pc *PreemptionController) calculatePreemptionScore(strategy string, podInf
 
 	case types.StrategyWeightedScore:
 		// Combined score: priority (40%), age (30%), resource (30%)
-		priorityScore := float64(podInfo.PriorityValue) / 1000.0 // normalize
+		priorityScore := float64(podInfo.PriorityValue) / 1000.0    // normalize
 		ageScore := time.Since(podInfo.CreationTime).Hours() / 24.0 // normalize to days
 		resourceScore := (float64(podInfo.CPURequest)/1000.0 + float64(podInfo.MemoryRequest)/1e9) / 10.0
 
@@ -452,10 +655,10 @@ func (pc *PreemptionController) calculatePreemptionScore(strategy string, podInf
 		ageScore := time.Since(podInfo.CreationTime).Hours() / 24.0
 
 		// Compute resource score (larger = lower score)
-		cpuNorm := float64(podInfo.CPURequest) / 4000.0      // normalize: 4 cores = 1.0
-		memNorm := float64(podInfo.MemoryRequest) / 8e9      // normalize: 8GB = 1.0
-		gpuNorm := float64(podInfo.GPURequest) / 2.0         // normalize: 2 GPUs = 1.0
-		computeScore := cpuNorm + memNorm + gpuNorm*2.0      // GPU weighted more
+		cpuNorm := float64(podInfo.CPURequest) / 4000.0 // normalize: 4 cores = 1.0
+		memNorm := float64(podInfo.MemoryRequest) / 8e9 // normalize: 8GB = 1.0
+		gpuNorm := float64(podInfo.GPURequest) / 2.0    // normalize: 2 GPUs = 1.0
+		computeScore := cpuNorm + memNorm + gpuNorm*2.0 // GPU weighted more
 
 		// Storage I/O score (higher I/O = lower score)
 		readNorm := float64(podInfo.StorageReadMBps) / 500.0   // normalize: 500 MB/s = 1.0
@@ -514,31 +717,63 @@ func (pc *PreemptionController) selectPodsToPreempt(job *PreemptionJob, candidat
 	return selectedPods
 }
 
-// executePreemption executes the actual pod eviction
+// executePreemption executes the actual pod eviction.
+// 해제량은 퇴거 성공 파드의 요청량(cpu·memory·gpu)만 합산해 requests_released 로 보고한다.
+// 스토리지 처리량은 요청량이 아니므로 해제량에 넣지 않는다. 선택한 퇴거가 모두 실패하면 오류.
 func (pc *PreemptionController) executePreemption(job *PreemptionJob, selectedPods []types.PreemptionCandidate) error {
 	ctx := context.Background()
 	results := make([]types.PreemptedPodInfo, 0)
 
-	totalCPUFreed := int64(0)
-	totalMemoryFreed := int64(0)
-	totalGPUFreed := int32(0)
-	totalStorageReadFreed := int64(0)
-	totalStorageWriteFreed := int64(0)
-	totalStorageIOPSFreed := int64(0)
+	totalCPU := int64(0)
+	totalMemory := int64(0)
+	totalGPU := int32(0)
+	succeeded := 0
 
+	pc.jobsMux.Lock()
+	benPrio := job.Details.BeneficiaryPriority
+	grace, cg := job.Request.GracePeriodSeconds, pc.checkpointGrace
+	if cg.Enabled {
+		grace = cg.Seconds
+		s := cg.Seconds
+		job.Details.CheckpointGraceSeconds = &s
+		job.Details.CheckpointGraceNote = checkpointGraceNote(s)
+	}
+	pc.jobsMux.Unlock()
+	pdb := pdbBudget{}
 	for _, pod := range selectedPods {
 		preemptedAt := time.Now()
-
-		// Evict the pod
-		err := pc.k8sClient.EvictPod(ctx, pod.PodNamespace, pod.PodName, job.Request.GracePeriodSeconds)
-
 		result := types.PreemptedPodInfo{
 			PodName:       pod.PodName,
 			PodNamespace:  pod.PodNamespace,
 			PriorityValue: pod.PriorityValue,
 			PreemptedAt:   preemptedAt,
-			ResourceFreed: pod.ResourceRequests,
+			UID:           pod.UID,
+			OwnerKind:     pod.OwnerKind,
+			OwnerUID:      pod.OwnerUID,
+			OwnerName:     pod.OwnerName,
+			Resume:        resumePath(pod.OwnerKind, pod.OwnerName),
 		}
+		// v2.13 item 7: 수혜 파드보다 priority 가 낮지 않은 파드는 절대 퇴거하지 않는다(후보 필터의 이중 확인).
+		if benPrio != nil && pod.PriorityValue >= *benPrio {
+			result.Status = "skipped"
+			result.ErrorMessage = fmt.Sprintf("priority %d is not lower than the beneficiary's %d", pod.PriorityValue, *benPrio)
+			results = append(results, result)
+			continue
+		}
+
+		// v2.13 bundle 1: 서비스형(Deployment/StatefulSet) 파드는 PDB 가 허용하는 중단 수 안에서만 퇴거한다.
+		var pdbName string
+		if cg.Enabled {
+			var why string
+			if pdbName, why = pc.pdbAllows(ctx, &pdb, pod); why != "" {
+				result.Status = "skipped"
+				result.ErrorMessage = why
+				results = append(results, result)
+				continue
+			}
+		}
+
+		err := pc.k8sClient.EvictPod(ctx, pod.PodNamespace, pod.PodName, grace)
 
 		if err != nil {
 			result.Status = "failed"
@@ -550,22 +785,21 @@ func (pc *PreemptionController) executePreemption(job *PreemptionJob, selectedPo
 			pc.metrics.FailedPreemptions++
 			pc.jobsMux.Unlock()
 		} else {
+			pdb.used(pdbName)
+			succeeded++
 			result.Status = "success"
-			log.Printf("Successfully evicted pod %s/%s (Storage I/O freed: Read=%dMB/s, Write=%dMB/s, IOPS=%d)",
+			result.RequestsReleased = types.ResourceAmount{
+				CPU:    pod.ResourceRequests.CPU,
+				Memory: pod.ResourceRequests.Memory,
+				GPU:    pod.ResourceRequests.GPU,
+			}
+			log.Printf("Successfully evicted pod %s/%s (requests released: cpu=%s memory=%s gpu=%d)",
 				pod.PodNamespace, pod.PodName,
-				pod.ResourceRequests.StorageReadMBps,
-				pod.ResourceRequests.StorageWriteMBps,
-				pod.ResourceRequests.StorageIOPS)
+				pod.ResourceRequests.CPU, pod.ResourceRequests.Memory, pod.ResourceRequests.GPU)
 
-			// Accumulate freed resources
-			totalCPUFreed += pc.parseCPU(pod.ResourceRequests.CPU)
-			totalMemoryFreed += pc.parseMemory(pod.ResourceRequests.Memory)
-			totalGPUFreed += pod.ResourceRequests.GPU
-
-			// Accumulate freed storage I/O
-			totalStorageReadFreed += pod.ResourceRequests.StorageReadMBps
-			totalStorageWriteFreed += pod.ResourceRequests.StorageWriteMBps
-			totalStorageIOPSFreed += pod.ResourceRequests.StorageIOPS
+			totalCPU += pc.parseCPU(pod.ResourceRequests.CPU)
+			totalMemory += pc.parseMemory(pod.ResourceRequests.Memory)
+			totalGPU += pod.ResourceRequests.GPU
 
 			pc.jobsMux.Lock()
 			job.Details.SuccessfulPreemptions++
@@ -577,53 +811,51 @@ func (pc *PreemptionController) executePreemption(job *PreemptionJob, selectedPo
 		results = append(results, result)
 	}
 
-	// Update freed resources including Storage I/O
 	pc.jobsMux.Lock()
 	job.Details.PreemptedPods = results
-	job.Details.ResourceFreed = types.ResourceAmount{
-		CPU:              formatMillicores(totalCPUFreed),
-		Memory:           formatBytes(totalMemoryFreed),
-		GPU:              totalGPUFreed,
-		StorageReadMBps:  totalStorageReadFreed,
-		StorageWriteMBps: totalStorageWriteFreed,
-		StorageIOPS:      totalStorageIOPSFreed,
+	job.Details.RequestsReleased = types.ResourceAmount{
+		CPU:    formatMillicores(totalCPU),
+		Memory: formatBytes(totalMemory),
+		GPU:    totalGPU,
 	}
-
-	// Update global metrics
-	pc.updateGlobalMetrics(totalCPUFreed, totalMemoryFreed, totalGPUFreed)
+	job.Details.MeasuredFreed = types.MeasuredFreedRequests{Availability: "unavailable", Reason: "pending: measured when the effect is judged"}
+	pc.updateGlobalMetrics(totalCPU, totalMemory, totalGPU)
 	pc.jobsMux.Unlock()
 
-	// Log storage I/O summary
-	if totalStorageReadFreed > 0 || totalStorageWriteFreed > 0 || totalStorageIOPSFreed > 0 {
-		log.Printf("Preemption job %s: Total Storage I/O freed - Read: %dMB/s, Write: %dMB/s, IOPS: %d",
-			job.ID, totalStorageReadFreed, totalStorageWriteFreed, totalStorageIOPSFreed)
+	if len(selectedPods) > 0 && succeeded == 0 {
+		return fmt.Errorf("all %d selected evictions failed", len(selectedPods))
 	}
-
 	return nil
 }
 
-// checkTargetAchieved checks if the preemption target was met
-func (pc *PreemptionController) checkTargetAchieved(job *PreemptionJob) bool {
-	targetAmount := pc.parseResourceAmount(job.Request.TargetAmount, job.Request.ResourceType)
-	freedAmount := int64(0)
-
-	switch job.Request.ResourceType {
-	case "cpu":
-		freedAmount = pc.parseCPU(job.Details.ResourceFreed.CPU)
-	case "memory":
-		freedAmount = pc.parseMemory(job.Details.ResourceFreed.Memory)
-	case "gpu":
-		freedAmount = int64(job.Details.ResourceFreed.GPU)
-	case "storage":
-		// Total I/O throughput (read + write MB/s)
-		freedAmount = job.Details.ResourceFreed.StorageReadMBps + job.Details.ResourceFreed.StorageWriteMBps
-	case "storage_iops":
-		freedAmount = job.Details.ResourceFreed.StorageIOPS
-	case "all":
-		freedAmount = int64(job.Details.SuccessfulPreemptions)
+// checkTargetAchieved 는 실측 해제량(퇴거 뒤 대상 노드에서 할당이 풀린 요청량)으로 목표 달성을 판정한다.
+// 해제량을 읽지 못했거나 스토리지 처리량·IOPS 목표(측정하지 않음)면 달성으로 판정하지 않는다.
+func (pc *PreemptionController) checkTargetAchieved(req *types.PreemptionRequest, freed types.MeasuredFreedRequests) (bool, string) {
+	if freed.Availability != "available" {
+		return false, "unavailable: " + orUnknownReason(freed.Reason)
 	}
+	targetAmount := pc.parseResourceAmount(req.TargetAmount, req.ResourceType)
+	var got int64
+	switch req.ResourceType {
+	case "cpu":
+		got = freed.CPUMilli
+	case "memory":
+		got = freed.MemoryBytes
+	case "gpu":
+		got = int64(freed.GPU)
+	case "all":
+		got = int64(len(freed.Gone))
+	default:
+		return false, "unavailable: storage throughput freed by eviction is not measured"
+	}
+	return got >= targetAmount, "measured_freed_requests"
+}
 
-	return freedAmount >= targetAmount
+func orUnknownReason(s string) string {
+	if s == "" {
+		return "reason not reported"
+	}
+	return s
 }
 
 // Helper functions
@@ -748,10 +980,54 @@ func (pc *PreemptionController) updateGlobalMetrics(cpuFreed, memoryFreed int64,
 	pc.metrics.TotalGPUFreed += gpuFreed
 }
 
+// clonePreemptionDetails returns a deep copy of d so callers outside the lock
+// cannot race with executePreemption which appends to PreemptedPods and mutates
+// counter fields under jobsMux.Lock.
+func clonePreemptionDetails(d *types.PreemptionDetails) *types.PreemptionDetails {
+	if d == nil {
+		return nil
+	}
+	c := *d // shallow copy — scalars, value-type structs (InitialNodeState, RequestsReleased)
+	if d.UpdatedAt != nil {
+		t := *d.UpdatedAt
+		c.UpdatedAt = &t
+	}
+	if d.CompletedAt != nil {
+		t := *d.CompletedAt
+		c.CompletedAt = &t
+	}
+	// PreemptionCandidates: populated during analysis; elements are value types.
+	if d.PreemptionCandidates != nil {
+		c.PreemptionCandidates = make([]types.PreemptionCandidate, len(d.PreemptionCandidates))
+		copy(c.PreemptionCandidates, d.PreemptionCandidates)
+	}
+	// PreemptedPods: appended to during execution.
+	if d.PreemptedPods != nil {
+		c.PreemptedPods = make([]types.PreemptedPodInfo, len(d.PreemptedPods))
+		copy(c.PreemptedPods, d.PreemptedPods)
+	}
+	if d.BeneficiaryPriority != nil {
+		v := *d.BeneficiaryPriority
+		c.BeneficiaryPriority = &v
+	}
+	c.MeasuredFreed.Gone = append([]string(nil), d.MeasuredFreed.Gone...)
+	c.MeasuredFreed.StillAllocated = append([]string(nil), d.MeasuredFreed.StillAllocated...)
+	c.Effect = d.Effect.Clone()
+	return &c
+}
+
 // GetPreemption retrieves a preemption job by ID
 func (pc *PreemptionController) GetPreemption(jobID string) (*types.PreemptionResponse, error) {
 	pc.jobsMux.RLock()
 	job, exists := pc.jobs[jobID]
+	var details *types.PreemptionDetails
+	var status types.PreemptionStatus
+	var id string
+	if exists {
+		details = clonePreemptionDetails(job.Details)
+		status = job.Status
+		id = job.ID
+	}
 	pc.jobsMux.RUnlock()
 
 	if !exists {
@@ -759,10 +1035,10 @@ func (pc *PreemptionController) GetPreemption(jobID string) (*types.PreemptionRe
 	}
 
 	return &types.PreemptionResponse{
-		PreemptionID: job.ID,
-		Status:       job.Status,
-		Message:      pc.getStatusMessage(job.Status),
-		Details:      job.Details,
+		PreemptionID: id,
+		Status:       status,
+		Message:      pc.getStatusMessage(status),
+		Details:      details,
 	}, nil
 }
 
@@ -777,7 +1053,7 @@ func (pc *PreemptionController) ListPreemptions() []*types.PreemptionResponse {
 			PreemptionID: job.ID,
 			Status:       job.Status,
 			Message:      pc.getStatusMessage(job.Status),
-			Details:      job.Details,
+			Details:      clonePreemptionDetails(job.Details),
 		})
 	}
 	return result

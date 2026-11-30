@@ -18,8 +18,21 @@ rules:
   resources: ["pods", "persistentvolumeclaims", "nodes"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 - apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: [""]
   resources: ["pods/eviction"]
   verbs: ["create"]
+# v2.13 bundle 1: preemption (PREEMPTION_CHECKPOINT_GRACE_ENABLED) keeps service victims within their PodDisruptionBudget.
+# The code only lists PDBs in the victim's namespace (pkg/k8s.DisruptionBudgetFor), so list is the only verb.
+# Same rule as the kit's vendor/ai-storage-package/manifests/rbac/ai-storage-rbac.yaml (ClusterRole ai-storage-orchestrator).
+- apiGroups: ["policy"]
+  resources: ["poddisruptionbudgets"]
+  verbs: ["list"]
+# v2.13 item 7: caching reads the copy pod's JSON result (files/bytes/manifest sha256) from its log.
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create"]
@@ -29,9 +42,24 @@ rules:
 - apiGroups: ["apps"]
   resources: ["deployments/scale", "statefulsets/scale", "replicasets/scale"]
   verbs: ["get", "update", "patch"]
+# batch/jobs: owner-aware 마이그레이션이 Job 소유 파드를 옮긴 뒤 원본 Job을 삭제(cascade)하는 데 필요.
+# 이 권한이 없으면 DeleteJob이 forbidden으로 실패해 원본 Job/pod가 정리되지 않는다(E2E에서 확인).
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "delete"]
 - apiGroups: ["metrics.k8s.io"]
   resources: ["pods", "nodes"]
   verbs: ["get", "list"]
+# v2.9 P1 인제스트 보강: volume_id(PV UID 대체)·티어 판정(PVC→PV→SC), kueue_wait_seconds
+- apiGroups: [""]
+  resources: ["persistentvolumes"]
+  verbs: ["get", "list", "watch", "patch"]   # patch: synthetic tier provider의 keti.apollo/* 라벨만
+- apiGroups: ["storage.k8s.io"]
+  resources: ["storageclasses"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources: ["workloads"]
+  verbs: ["get", "list", "watch"]
 - apiGroups: [""]
   resources: ["events"]
   verbs: ["create", "patch"]
@@ -93,6 +121,25 @@ spec:
           value: "8080"
         - name: MAX_CONCURRENT_MIGRATIONS
           value: "3"
+        # 영속 상태는 준비하되 명시적으로 승인하기 전에는 실제 Migration을 실행하지 않는다.
+        - name: ENABLE_EXECUTION_CONTEXT_PERSISTENCE
+          value: "true"
+        - name: MIGRATION_CLOSED_LOOP_ENABLED
+          value: "false"
+        - name: MIGRATION_ACTION_ENABLED
+          value: "false"
+        # v2.13 bundle 3 item 5: 이동 작업(복사 보조 파드) CPU·대역폭 상한. 켜면 MIGRATION_WORK_CPU_LIMIT(예 "500m"),
+        # MIGRATION_WORK_MEMORY_LIMIT, MIGRATION_WORK_BANDWIDTH_MBPS 를 읽는다(빈 값 = 그 상한 없음). 사용자 컨테이너는 불변.
+        - name: MIGRATION_WORK_CAPS_ENABLED
+          value: "false"
+        - name: MIGRATION_STATE_NAMESPACE
+          value: "kube-system"
+        - name: MIGRATION_POLL_INTERVAL
+          value: "1s"
+        - name: MIGRATION_POLL_DEADLINE
+          value: "5m"
+        - name: ACTION_OUTBOX_INTERVAL
+          value: "1s"
         # config.yaml 경로를 명시(ResolvePath 기본값과 동일). ConfigMap 은 아래 volume 으로
         # /etc/orchestrator 에 마운트된다.
         - name: ORCHESTRATOR_CONFIG
@@ -191,17 +238,15 @@ data:
       format: "json"
 
     provisioning:
-      # tier(L1/L2/L3/S3) → 실제 클러스터 StorageClass 매핑.
-      # WHY: 클러스터엔 storage-l1/l2/l3/s3 만 존재. 기존엔 이 매핑이 Go 바이너리에
-      #      하드코딩(과거엔 high-throughput)돼 있어 SC 명명이 바뀌면 재빌드가 필요했다.
+      # 정규 tier(NVME/HDD, v2.10 2티어 계약) → 실제 클러스터 StorageClass 매핑.
+      # WHY: 기존엔 이 매핑이 Go 바이너리에 하드코딩돼 있어 SC 명명이 바뀌면 재빌드가 필요했다.
       #      여기서 관리하면 ConfigMap 만 수정하고 재시작하면 된다.
-      # default_storage_class: 알 수 없는 tier 가 들어왔을 때의 보정용 SC.
-      default_storage_class: storage-l2
+      #      레거시 키(L1/L2/L3/S3)는 무시된다(새 PVC 는 새 SC 이름). 레거시 입력 값은 NVME/HDD 로 정규화된다.
+      # default_storage_class: tier 를 정하지 못했을 때 쓰는 설정 기본 SC.
+      default_storage_class: storage-nvme
       tier_storage_classes:
-        L1: storage-l1
-        L2: storage-l2
-        L3: storage-l3
-        S3: storage-s3
+        NVME: storage-nvme
+        HDD: storage-hdd
 ---
 # HPA 는 기본 매니페스트에서 제외함.
 # 클러스터에 남아 있으면 CPU/메모리에 따라 replica 가 2~3으로 늘어 같은 RS 에 Pod 가 둘 뜨는 현상이 난다.
